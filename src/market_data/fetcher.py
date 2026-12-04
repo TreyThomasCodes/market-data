@@ -67,17 +67,21 @@ def request_for(cal: Calendar, unit: Unit) -> tuple[str, tuple, dict]:
             # ThetaData's end_time takes in the bar starting then; a bar belongs where it starts, so the last bar
             # of the window starts one interval before its end (seen 2026-12-04: a 16:15 bar in a 16:15 window).
             end -= timedelta(milliseconds=unit.interval_ms)
-        kw["start_time"], kw["end_time"] = _hms(rth[0].start), _hms(end)
+        start = end if unit.kind == "option_close_greeks" else rth[0].start  # the close only
+        kw["start_time"], kw["end_time"] = _hms(start), _hms(end)
     method = {
         "option_quote": "option_history_quote",
         "option_quote_tick": "option_history_quote",
         "option_trade_quote": "option_history_trade_quote",
         "option_greeks": "option_history_greeks_first_order",
+        "option_close_greeks": "option_history_greeks_first_order",
         "option_ohlc": "option_history_ohlc",
         "option_open_interest": "option_history_open_interest",
     }[unit.kind]
     if unit.kind == "option_quote_tick":
         kw["interval"] = "tick"
+    elif unit.kind == "option_close_greeks":
+        kw["interval"] = "1m"  # 1s gives the same rows 50-300 times slower (README: Phase 3)
     elif unit.interval_ms is not None:
         kw["interval"] = interval_str(unit.interval_ms)
     return method, (unit.root, unit.expiration), kw

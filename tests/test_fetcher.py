@@ -214,3 +214,25 @@ def test_bar_window_ends_at_the_last_bar_starting_inside_it(cal):
 def test_rows_for_another_root_are_refused():
     with pytest.raises(IngestError, match="other roots"):
         convert(unit(), raw_quotes().with_columns(symbol=pl.lit("SPX")))
+
+
+def test_close_snapshot_asks_for_the_close_only(cal):
+    m, args, kw = request_for(cal, Unit("option_close_greeks", "SPXW", D, expiration=D))
+    assert m == "option_history_greeks_first_order" and args == ("SPXW", D)
+    assert (kw["start_time"], kw["end_time"], kw["interval"]) == ("16:00:00", "16:00:00", "1m")
+    _, _, kw = request_for(cal, Unit("option_close_greeks", "SPXW", D, expiration=date(2024, 3, 15)))
+    assert (kw["start_time"], kw["end_time"]) == ("16:15:00", "16:15:00")
+    _, _, kw = request_for(cal, Unit("option_close_greeks", "SPY", date(2024, 11, 29), expiration=date(2024, 12, 6)))
+    assert kw["end_time"] == "13:15:00"
+
+
+def test_close_snapshot_converts_and_labels_rth(cal):
+    from market_data.writer import prepare
+    u = Unit("option_close_greeks", "SPXW", D, expiration=D)
+    raw = pl.DataFrame({"symbol": "SPXW", "ms_of_day": [57_600_000], "date": [20240314], "expiration": [20240314],
+                        "strike": [5100.0], "right": ["C"], "bid": 1.0, "ask": 1.1, "delta": 0.5, "theta": -1.0,
+                        "vega": 0.1, "rho": 0.0, "epsilon": 0.0, "lambda": 2.0, "implied_volatility": 0.2,
+                        "iv_error": 0.0, "underlying_ms_of_day": [57_600_000], "underlying_price": 5150.0,
+                        "underlying_date": [20240314]})
+    df = prepare(cal, u, convert(u, raw))
+    assert df.select("trade_date", "session").rows() == [(D, "rth")] and "interval_ms" not in df.columns

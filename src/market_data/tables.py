@@ -30,6 +30,9 @@ TS = [("ts", "TIMESTAMPTZ NOT NULL")]
 BAR = [("bar_start", "TIMESTAMPTZ NOT NULL"), ("bar_end", "TIMESTAMPTZ NOT NULL")]
 INTERVAL = [("interval_ms", "INTEGER NOT NULL")]
 UNIT = [("unit_id", "BIGINT NOT NULL")]
+GREEKS = [("bid", "DOUBLE"), ("ask", "DOUBLE"), ("delta", "DOUBLE"), ("theta", "DOUBLE"), ("vega", "DOUBLE"),
+          ("rho", "DOUBLE"), ("epsilon", "DOUBLE"), ("lambda", "DOUBLE"), ("implied_volatility", "DOUBLE"),
+          ("iv_error", "DOUBLE"), ("underlying_ts", "TIMESTAMPTZ"), ("underlying_price", "DOUBLE")]
 
 
 @dataclass(frozen=True)
@@ -82,11 +85,11 @@ TABLES: dict[str, Table] = {t.name: t for t in [
     _t("option_trade_quote", Kind.EVENT, "ts", TS, LABELS, CONTRACT, TRADE, [("quote_ts", "TIMESTAMPTZ")], QUOTE,
        UNIT),
     # First-order Greeks at each interval's end (a snapshot), with the underlying they were computed from.
-    _t("option_greeks", Kind.SNAPSHOT, "ts", TS, LABELS, CONTRACT, INTERVAL,
-       [("bid", "DOUBLE"), ("ask", "DOUBLE"), ("delta", "DOUBLE"), ("theta", "DOUBLE"), ("vega", "DOUBLE"),
-        ("rho", "DOUBLE"), ("epsilon", "DOUBLE"), ("lambda", "DOUBLE"), ("implied_volatility", "DOUBLE"),
-        ("iv_error", "DOUBLE"), ("underlying_ts", "TIMESTAMPTZ"),
-        ("underlying_price", "DOUBLE")], UNIT),
+    _t("option_greeks", Kind.SNAPSHOT, "ts", TS, LABELS, CONTRACT, INTERVAL, GREEKS, UNIT),
+    # The session-close snapshot of first-order Greeks, one row per contract at the product's regular close: the
+    # daily figure (README: Time semantics). Its own table (Trey, 2026-12-04), so it's never stored twice beside a
+    # full 1-minute day. Fetched at a 1-minute interval (a 1-second one takes minutes for the same rows).
+    _t("option_close_greeks", Kind.SNAPSHOT, "ts", TS, LABELS, CONTRACT, GREEKS, UNIT),
     # Trade bars [bar_start, bar_end); bars with no trades are dropped at ingest (README: Time semantics).
     _t("option_ohlc", Kind.EVENT, "bar_start", BAR, LABELS, CONTRACT, INTERVAL,
        [("open", "DOUBLE NOT NULL"), ("high", "DOUBLE NOT NULL"), ("low", "DOUBLE NOT NULL"),

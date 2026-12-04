@@ -107,11 +107,12 @@ def convert(unit: Unit, raw: pl.DataFrame | None) -> pl.DataFrame:
         df = raw.with_columns(*_contract(raw, unit), _ts(raw, "date", "ms_of_day").alias("ts"),
                               _ts(raw, "date", "quote_ms_of_day").alias("quote_ts"))
         return _finish(df, unit)
-    if k == "option_greeks":
+    if k in ("option_greeks", "option_close_greeks"):
         _need(raw, ["date", "ms_of_day", "underlying_date", "underlying_ms_of_day", *GREEKS_COLS], k)
         df = raw.with_columns(*_contract(raw, unit), _ts(raw, "date", "ms_of_day").alias("ts"),
-                              _ts(raw, "underlying_date", "underlying_ms_of_day").alias("underlying_ts"),
-                              pl.lit(unit.interval_ms, pl.Int32).alias("interval_ms"))
+                              _ts(raw, "underlying_date", "underlying_ms_of_day").alias("underlying_ts"))
+        if k == "option_greeks":
+            df = df.with_columns(pl.lit(unit.interval_ms, pl.Int32).alias("interval_ms"))
         return _finish(df, unit)
     if k == "option_ohlc":
         _need(raw, ["date", "ms_of_day", *OHLC_COLS], k)
