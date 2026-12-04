@@ -5,6 +5,9 @@
 - The ThetaData call covers the unit's window: regular hours from the calendar for the root, date and expiration
   (16:15 or 16:00, 13:00/13:15 on half days), since ThetaDataDx's own default is 09:30-16:00.
 - NotFound is an empty answer and is stored as one, so it isn't asked again.
+- Big answers (ticks, trade-quotes, anything finer than a minute) are streamed: each chunk is converted, labelled
+  and written to a temporary Parquet part as it arrives, then the parts go in with the coverage row in one
+  transaction. A whole buffered answer can pass 100 MB for a single contract's ticks (README: Phase 3).
 - A date that may still be incomplete isn't stored. When a date is complete is still open (README: Open questions;
   the date-completeness monitor); until it's settled, only dates before yesterday are stored before 02:00 ET and
   before today after that (ThetaData: previous-day data can be missing 00:00-01:45 ET).
@@ -12,17 +15,21 @@
 from __future__ import annotations
 
 import logging
+import shutil
+import tempfile
 import threading
+from pathlib import Path
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta, timezone
 
 from .calendar import ET, Asset, Calendar, CalendarError
-from .ingest import convert
+from .ingest import continue_seq, convert
 from .store import Store
+from .tables import TABLES
 from .theta_client import SLOTS, Priority, ThetaClient
 from .units import Unit, split
-from .writer import write_unit
+from .writer import prepare, write_unit, write_unit_parts
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +43,13 @@ class NotStorable(Exception):
 def last_complete(now: datetime) -> date:
     et = now.astimezone(ET)
     return et.date() - timedelta(days=1 if et.time() >= COMPLETE_AFTER else 2)
+
+
+def streamed(unit: Unit) -> bool:
+    """Whether a unit's answer is streamed rather than taken whole."""
+    if unit.kind in ("option_quote_tick", "option_trade_quote"):
+        return True
+    return unit.kind in ("option_quote", "option_greeks", "option_ohlc") and unit.interval_ms < 60_000
 
 
 def interval_str(ms: int) -> str:
@@ -89,8 +103,10 @@ def request_for(cal: Calendar, unit: Unit) -> tuple[str, tuple, dict]:
 
 class Fetcher:
     def __init__(self, store: Store, calendar: Callable[[], Calendar | None], theta: ThetaClient,
-                 now: Callable[[], datetime] | None = None):
+                 now: Callable[[], datetime] | None = None, tmp_dir: Path | None = None):
         self.store = store
+        # Streamed parts go beside the lake (same disk, git-ignored); left over only if the process dies mid-fetch.
+        self.tmp_dir = Path(tmp_dir or store.data_path.parent / "tmp")
         self.calendar = calendar
         self.theta = theta
         self.now = now or (lambda: datetime.now(timezone.utc))
@@ -157,10 +173,46 @@ class Fetcher:
             return -1  # stored while this request waited
         cal = self._cal()
         method, args, kw = request_for(cal, unit)
-        got = self.theta.call(method, *args, priority=priority, **kw)
-        raw = None if got is None else got.to_polars()
-        df = convert(unit, raw)
-        n = write_unit(self.store, cal, unit, df)
+        if streamed(unit):
+            n = self._fetch_streamed(cal, unit, method, args, kw, priority)
+        else:
+            got = self.theta.call(method, *args, priority=priority, **kw)
+            raw = None if got is None else got.to_polars()
+            n = write_unit(self.store, cal, unit, convert(unit, raw))
         self.fetched += 1
         log.info("stored %s: %d row(s)", unit.key, n)
         return n
+
+    def _fetch_streamed(self, cal: Calendar, unit: Unit, method: str, args: tuple, kw: dict,
+                        priority: Priority) -> int:
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        d = Path(tempfile.mkdtemp(prefix=f"unit-{unit.id & 0xFFFFFFFF:08x}-", dir=self.tmp_dir))
+        parts: list[tuple[str, int, tuple]] = []  # (path, rows, first row's sort key)
+        state = {"seq": {}}
+        keys = TABLES[unit.kind].sort
+
+        def reset():
+            for p, _, _ in parts:
+                Path(p).unlink(missing_ok=True)
+            parts.clear()
+            state["seq"] = {}
+
+        def handler(chunk):
+            raw = chunk.to_polars()
+            if raw.height == 0:
+                return
+            df = prepare(cal, unit, continue_seq(convert(unit, raw), state["seq"]))
+            if df.height == 0:
+                return
+            p = str(d / f"part-{len(parts):05d}.parquet")
+            df.write_parquet(p)
+            parts.append((p, df.height, df.select(keys).row(0)))
+
+        try:
+            found = self.theta.stream(method, *args, handler=handler, reset=reset, priority=priority, **kw)
+            if not found or not parts:
+                return write_unit(self.store, cal, unit, convert(unit, None))
+            log.info("%s: %d row(s) in %d chunk(s)", unit.key, sum(p[1] for p in parts), len(parts))
+            return write_unit_parts(self.store, cal, unit, parts)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)

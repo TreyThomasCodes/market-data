@@ -68,7 +68,8 @@ def labels(cal: Calendar, t: Table, frame: pl.DataFrame) -> pl.DataFrame:
 
 
 def prepare(cal: Calendar, unit: Unit, df: pl.DataFrame) -> pl.DataFrame:
-    """The unit's frame as it's stored: checked, labelled, with unit_id, in the table's column order and sort."""
+    """The unit's frame (or one chunk of a streamed one) as it's stored: checked, labelled, with unit_id, in the
+    table's column order and sort."""
     t = TABLES[unit.kind]
     want = [c for c in t.names if c not in t.computed]
     missing, extra = set(want) - set(df.columns), set(df.columns) - set(want)
@@ -91,35 +92,77 @@ def write_unit(store: Store, cal: Calendar, unit: Unit, df: pl.DataFrame,
                fetched_at: datetime | None = None) -> int:
     """Store a fetched unit: its rows (none for an empty answer) and its coverage row, in one transaction. A unit
     stored before is replaced. Returns the row count."""
-    t = TABLES[unit.kind]
     df = prepare(cal, unit, df)
-    fetched_at = fetched_at or datetime.now(timezone.utc)
-    # Where an earlier copy's rows can be, for partition pruning: ThetaData's date, or the trade date GTH rows
-    # after 20:15 (or on a non-trading day) roll to.
-    lo, hi = unit.date, (cal.next_trading(unit.date) if t.label else unit.date)
     name = f"incoming_{next(_names)}"
     with store.cursor() as cur:
         cur.register(name, df.to_arrow())
         try:
-            cur.execute("BEGIN")
-            try:
-                if cur.execute(f"SELECT count(*) FROM {LAKE}.coverage WHERE unit_id = ?", [unit.id]).fetchone()[0]:
-                    cur.execute(f'DELETE FROM {LAKE}.{t.name} WHERE unit_id = ? AND "{t.partition_col}" BETWEEN ? AND ?',
-                                [unit.id, lo, hi])
-                    cur.execute(f"DELETE FROM {LAKE}.coverage WHERE unit_id = ?", [unit.id])
-                if df.height:
-                    cur.execute(f"INSERT INTO {LAKE}.{t.name} BY NAME SELECT * FROM {name}")
-                cur.execute(
-                    f"INSERT INTO {LAKE}.coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    [unit.id, unit.kind, unit.root, unit.date, unit.expiration, unit.interval_ms, unit.strike,
-                     unit.right, unit.window, unit.list_type, fetched_at, df.height])
-                cur.execute("COMMIT")
-            except Exception:
-                cur.execute("ROLLBACK")
-                raise
+            _commit(cur, cal, unit, [(f"SELECT * FROM {name}", [])], df.height, fetched_at)
         finally:
             cur.unregister(name)
     return df.height
+
+
+BATCH_ROWS = 1_000_000  # rows per INSERT of a streamed unit: one INSERT of a whole 1-second chain (8.1M rows) runs
+                       # out of memory under a 512MB DuckDB limit; 1M-row batches fit under 256MB (spikes/
+                       # write_strategies.py, 2026-12-04)
+
+
+def write_unit_parts(store: Store, cal: Calendar, unit: Unit, parts: list[tuple[str, int, tuple]],
+                     fetched_at: datetime | None = None) -> int:
+    """Store a streamed unit from Parquet parts, each a chunk through `prepare` (so sorted), given as (path, rows,
+    first row's sort key). Like `write_unit`, one transaction; the rows go in as batches of about BATCH_ROWS, in
+    order of their parts' first keys and each batch sorted, so memory stays bounded and files keep separate key
+    ranges when ThetaData sends contracts whole (it does: one contract per chunk, seen 2026-12-04)."""
+    t = TABLES[unit.kind]
+    cols = ", ".join(f'"{c}"' for c in t.names)
+    keys = ", ".join(f'"{c}"' for c in t.sort)
+    batches, cur_b, rows = [], [], 0
+    for path, n, _ in sorted(parts, key=lambda p: p[2]):
+        cur_b.append(path)
+        rows += n
+        if rows >= BATCH_ROWS:
+            batches.append(cur_b)
+            cur_b, rows = [], 0
+    if cur_b:
+        batches.append(cur_b)
+    inserts = [(f"SELECT {cols} FROM read_parquet(?) ORDER BY {keys}", [b]) for b in batches]
+    n_rows = sum(p[1] for p in parts)
+    with store.cursor() as cur:
+        _commit(cur, cal, unit, inserts, n_rows, fetched_at)
+    return n_rows
+
+
+def _commit(cur, cal: Calendar, unit: Unit, inserts: list[tuple[str, list]], n_rows: int,
+            fetched_at: datetime | None) -> None:
+    """Replace the unit's rows with those of the `inserts` (SELECTs and their parameters; none run if n_rows is 0)
+    and write its coverage row, in one transaction."""
+    t = TABLES[unit.kind]
+    fetched_at = fetched_at or datetime.now(timezone.utc)
+    # Where an earlier copy's rows can be, for partition pruning: ThetaData's date, or the trade date GTH rows
+    # after 20:15 (or on a non-trading day) roll to.
+    lo, hi = unit.date, (cal.next_trading(unit.date) if t.label else unit.date)
+    cur.execute("BEGIN")
+    try:
+        if cur.execute(f"SELECT count(*) FROM {LAKE}.coverage WHERE unit_id = ?", [unit.id]).fetchone()[0]:
+            cur.execute(f'DELETE FROM {LAKE}.{t.name} WHERE unit_id = ? AND "{t.partition_col}" BETWEEN ? AND ?',
+                        [unit.id, lo, hi])
+            cur.execute(f"DELETE FROM {LAKE}.coverage WHERE unit_id = ?", [unit.id])
+        if n_rows:
+            for src, params in inserts:
+                cur.execute(f"INSERT INTO {LAKE}.{t.name} BY NAME {src}", params)
+            got = cur.execute(f"SELECT count(*) FROM {LAKE}.{t.name} WHERE unit_id = ? "
+                              f'AND "{t.partition_col}" BETWEEN ? AND ?', [unit.id, lo, hi]).fetchone()[0]
+            if got != n_rows:
+                raise WriteError(f"{unit.key}: inserted {got} row(s), expected {n_rows}")
+        cur.execute(
+            f"INSERT INTO {LAKE}.coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [unit.id, unit.kind, unit.root, unit.date, unit.expiration, unit.interval_ms, unit.strike,
+             unit.right, unit.window, unit.list_type, fetched_at, n_rows])
+        cur.execute("COMMIT")
+    except Exception:
+        cur.execute("ROLLBACK")
+        raise
 
 
 def check_labels(store: Store, cal: Calendar, table: str, start: date, end: date, examples: int = 5) -> dict:

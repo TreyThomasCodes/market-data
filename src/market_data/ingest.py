@@ -136,5 +136,21 @@ def convert(unit: Unit, raw: pl.DataFrame | None) -> pl.DataFrame:
     raise IngestError(f"no conversion for {k}")
 
 
+def continue_seq(df: pl.DataFrame, counts: dict) -> pl.DataFrame:
+    """For a streamed answer: shift one converted chunk's `seq` past the ticks earlier chunks gave each contract, so
+    numbering runs on across chunk boundaries as if the answer had come whole. `counts` (contract -> ticks so far)
+    is updated."""
+    if "seq" not in df.columns or df.height == 0:
+        return df
+    keys = ["expiration", "strike", "right"]
+    before = pl.DataFrame([(*k, v) for k, v in counts.items()], orient="row",
+                          schema={"expiration": pl.Date, "strike": pl.Float64, "right": pl.String, "_n": pl.Int32})
+    df = (df.join(before, on=keys, how="left", maintain_order="left")
+          .with_columns(seq=pl.col("seq") + pl.col("_n").fill_null(0)).drop("_n"))
+    for *k, last in df.group_by(keys).agg(pl.col("seq").max()).iter_rows():
+        counts[tuple(k)] = last + 1
+    return df
+
+
 _EMPTY_TYPES = {"TIMESTAMPTZ": pl.Datetime("us", "UTC"), "DATE": pl.Date, "VARCHAR": pl.String, "DOUBLE": pl.Float64,
                 "INTEGER": pl.Int32, "SMALLINT": pl.Int16, "BIGINT": pl.Int64}

@@ -196,6 +196,24 @@ class ThetaClient:
 
     def call(self, method: str, *args, priority: Priority = Priority.INTERACTIVE, **kwargs):
         """Run one ThetaDataDx market-data call under the rules above. Returns its result, or None for NotFound."""
+        return self._run(method, lambda md: getattr(md, method)(*args, **kwargs), priority)
+
+    def stream(self, method: str, *args, handler: Callable, reset: Callable[[], None],
+               priority: Priority = Priority.INTERACTIVE, **kwargs) -> bool:
+        """Run a history call chunk by chunk (its `_builder`, one setter per keyword, `.stream(handler)`), so the
+        whole answer is never in memory. `reset` runs before every attempt: a retried stream starts again from the
+        first chunk, so whatever the handler kept from a failed attempt must go. An exception from the handler stops
+        the stream and is raised. Returns True, or False for NotFound."""
+        def run(md):
+            reset()
+            b = getattr(md, f"{method}_builder")(*args)
+            for k, v in kwargs.items():
+                b = getattr(b, k)(v)
+            b.stream(handler)
+            return True
+        return self._run(method, run, priority) is not None
+
+    def _run(self, method: str, fn: Callable, priority: Priority):
         attempt = 0
         while True:
             self._wait_until_open()
@@ -203,7 +221,7 @@ class ThetaClient:
             try:
                 with self.slots.take(priority):
                     self.requests += 1
-                    result = getattr(md, method)(*args, **kwargs)
+                    result = fn(md)
             except self.errors.NotFoundError:
                 self._note_success()
                 return None
