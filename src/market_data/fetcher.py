@@ -8,6 +8,10 @@
 - Big answers (ticks, trade-quotes, anything finer than a minute) are streamed: each chunk is converted, labelled
   and written to a temporary Parquet part as it arrives, then the parts go in with the coverage row in one
   transaction. A whole buffered answer can pass 100 MB for a single contract's ticks (README: Phase 3).
+- Index levels (`index_level`) come from one option contract's Greeks: of the date's trade list for the index's
+  option root (fetched and stored first if missing), the nearest expiration at its median traded strike, a call.
+  Every listed contract carries the same underlying price each second (README: Phase 3), so the choice only needs
+  a contract that's listed and quoted that day; `source` records it.
 - A date that may still be incomplete isn't stored. When a date is complete is still open (README: Open questions;
   the date-completeness monitor); until it's settled, only dates before yesterday are stored before 02:00 ET and
   before today after that (ThetaData: previous-day data can be missing 00:00-01:45 ET).
@@ -18,14 +22,14 @@ import logging
 import shutil
 import tempfile
 import threading
-from pathlib import Path
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
 
 from .calendar import ET, Asset, Calendar, CalendarError
-from .ingest import continue_seq, convert
-from .store import Store
+from .ingest import continue_seq, convert, convert_index
+from .store import LAKE, Store
 from .tables import TABLES
 from .theta_client import SLOTS, Priority, ThetaClient
 from .units import Unit, split
@@ -34,6 +38,7 @@ from .writer import prepare, write_unit, write_unit_parts
 log = logging.getLogger(__name__)
 
 COMPLETE_AFTER = time(2, 0)  # provisional; see the module docstring
+INDEX_SOURCES = {"SPX": "SPXW"}  # index -> the option root its levels come from
 
 
 class NotStorable(Exception):
@@ -172,6 +177,11 @@ class Fetcher:
         if split(self.store, [unit])[0]:
             return -1  # stored while this request waited
         cal = self._cal()
+        if unit.kind == "index_level":
+            n = self._fetch_index(cal, unit, priority)
+            self.fetched += 1
+            log.info("stored %s: %d row(s)", unit.key, n)
+            return n
         method, args, kw = request_for(cal, unit)
         if streamed(unit):
             n = self._fetch_streamed(cal, unit, method, args, kw, priority)
@@ -216,3 +226,27 @@ class Fetcher:
             return write_unit_parts(self.store, cal, unit, parts)
         finally:
             shutil.rmtree(d, ignore_errors=True)
+
+    def _fetch_index(self, cal: Calendar, unit: Unit, priority: Priority) -> int:
+        src = INDEX_SOURCES.get(unit.root)
+        if src is None:
+            raise ValueError(f"{unit.key}: no option root to build {unit.root} from (known: {sorted(INDEX_SOURCES)})")
+        listing = Unit("option_contracts", src, unit.date, list_type="trade")
+        self.fetch_one(listing, priority)
+        with self.store.cursor() as cur:
+            rows = cur.execute(f'SELECT DISTINCT expiration, strike FROM {LAKE}.option_contracts '
+                               'WHERE unit_id = ? AND "date" = ? ORDER BY 1, 2', [listing.id, unit.date]).fetchall()
+        if not rows:
+            return write_unit(self.store, cal, unit, convert(unit, None))
+        exp = rows[0][0]
+        strikes = [k for e, k in rows if e == exp]
+        strike = strikes[len(strikes) // 2]
+        rth = [s for s in cal.sessions(unit.root, unit.date, asset=Asset.INDEX) if s.name == "rth"]
+        if len(rth) != 1:
+            raise CalendarError(f"{unit.key}: no regular session on {unit.date}")
+        got = self.theta.call("option_history_greeks_first_order", src, exp, date=unit.date, strike=f"{strike:g}",
+                              right="C", interval=interval_str(unit.interval_ms), start_time=_hms(rth[0].start),
+                              end_time=_hms(rth[0].end), priority=priority)
+        source = f"{src} {exp.isoformat()} {strike:g} C"
+        df = convert_index(unit, None if got is None else got.to_polars(), src, source)
+        return write_unit(self.store, cal, unit, df)

@@ -44,7 +44,8 @@ def _check_belongs(t: Table, unit: Unit, df: pl.DataFrame) -> None:
             raise WriteError(f"{unit.key}: {n} row(s) with {what}")
 
     bad(pl.col("root") == unit.root, f"root other than {unit.root}")
-    bad(pl.col("right").is_in(["C", "P"]), "right not C or P")
+    if "right" in df.columns:
+        bad(pl.col("right").is_in(["C", "P"]), "right not C or P")
     if unit.expiration is not None:
         bad(pl.col("expiration") == unit.expiration, f"expiration other than {unit.expiration}")
     if unit.interval_ms is not None:
@@ -61,9 +62,9 @@ def _check_belongs(t: Table, unit: Unit, df: pl.DataFrame) -> None:
 
 
 def labels(cal: Calendar, t: Table, frame: pl.DataFrame) -> pl.DataFrame:
-    """trade_date and session for `frame` (ts, root, expiration) under table `t`'s rule: the calendar's labels, with
-    the session fixed where the table says what session its figures apply to."""
-    out = cal.label_frame(frame, t.label).select("trade_date", "session")
+    """trade_date and session for `frame` (ts and the table's label_inputs) under table `t`'s rule: the calendar's
+    labels for its asset, with the session fixed where the table says what session its figures apply to."""
+    out = cal.label_frame(frame, t.label, t.asset).select("trade_date", "session")
     return out.with_columns(session=pl.lit(t.session)) if t.session else out
 
 
@@ -78,7 +79,7 @@ def prepare(cal: Calendar, unit: Unit, df: pl.DataFrame) -> pl.DataFrame:
     df = _utc(df, [c for c, typ in t.columns if typ.startswith("TIMESTAMPTZ") and c in df.columns])
     _check_belongs(t, unit, df)
     if t.label:
-        frame = df.select(pl.col(t.time).alias("ts"), "root", "expiration")
+        frame = df.select(pl.col(t.time).alias("ts"), *t.label_inputs)
         try:
             lab = labels(cal, t, frame)
         except CalendarError as e:
@@ -175,7 +176,7 @@ def check_labels(store: Store, cal: Calendar, table: str, start: date, end: date
     t1 = datetime.combine(end, time(0), ET) + timedelta(days=1)
     with store.cursor() as cur:
         df = cur.sql(
-            f'SELECT "{t.time}" AS ts, root, expiration, trade_date, session FROM {LAKE}.{t.name} '
+            f'SELECT "{t.time}" AS ts, {", ".join(t.label_inputs)}, trade_date, session FROM {LAKE}.{t.name} '
             f'WHERE trade_date BETWEEN ? AND ? OR ("{t.time}" >= ? AND "{t.time}" < ?)',
             params=[start, end, t0, t1]).pl()
     if not df.height:
@@ -220,7 +221,7 @@ def relabel_unit(store: Store, cal: Calendar, kind: str, unit_id: int, d: date) 
             if not df.height:
                 cur.execute("COMMIT")
                 return 0
-            frame = df.select(pl.col(t.time).alias("ts"), "root", "expiration")
+            frame = df.select(pl.col(t.time).alias("ts"), *t.label_inputs)
             new = labels(cal, t, frame)
             moved = df.filter((df["trade_date"] != new["trade_date"]) | (df["session"] != new["session"])).height
             if not moved:

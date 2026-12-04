@@ -8,9 +8,11 @@ Done once, before storing (README: Fetching):
   with no trades are dropped (ThetaData fills them with 0.00 prices).
 
 Checked against production on 2026-12-04 (`spikes/phase3_live.py`): column names and types per kind, strikes in
-dollars, rights C/P, a `symbol` column on every frame. Still assumed: ms_of_day is wall-clock time, so the repeated
-hour when clocks go back is ambiguous and raises until it's probed. Anything else unexpected raises IngestError
-instead of storing a guess.
+dollars, rights C/P, a `symbol` column on every frame. ms_of_day is ET wall-clock time: on the Sundays clocks
+change, SPXW's evening quotes start at 20:16 as on any Sunday, the spring-forward day skips the missing hour, and the
+fall-back day lists the repeated hour once, as empty filler (README: Phase 3). A time in that hour is ambiguous and
+raises; no options trade then, and no fetch window covers it. Anything else unexpected raises IngestError instead
+of storing a guess.
 """
 from __future__ import annotations
 
@@ -125,6 +127,8 @@ def convert(unit: Unit, raw: pl.DataFrame | None) -> pl.DataFrame:
         _need(raw, ["date", "ms_of_day", "open_interest"], k)
         df = raw.with_columns(*_contract(raw, unit), _ts(raw, "date", "ms_of_day").alias("ts"))
         return _finish(df, unit)
+    if k == "index_level":
+        raise IngestError("index levels convert with convert_index (they need the source contract)")
     if k == "option_contracts":
         _need(raw, ["symbol", "expiration", "strike", "right"], k)
         other = raw.filter(pl.col("symbol") != unit.root)["symbol"].unique().to_list()
@@ -134,6 +138,21 @@ def convert(unit: Unit, raw: pl.DataFrame | None) -> pl.DataFrame:
                               pl.lit(unit.list_type).alias("list_type"))
         return _finish(df, unit)
     raise IngestError(f"no conversion for {k}")
+
+
+def convert_index(unit: Unit, raw: pl.DataFrame | None, source_root: str, source: str) -> pl.DataFrame:
+    """Index levels from one contract's Greeks: the underlying price at the underlying's own time, for the seconds
+    that have one (none at the open's first instant: no index print yet, ThetaData gives 0)."""
+    if raw is None or raw.height == 0:
+        return convert(unit, None)
+    _need(raw, ["symbol", "underlying_date", "underlying_ms_of_day", "underlying_price"], unit.kind)
+    other = raw.filter(pl.col("symbol") != source_root)["symbol"].unique().to_list()
+    if other:
+        raise IngestError(f"{unit.key}: rows for other roots {other[:5]}")
+    df = raw.filter(pl.col("underlying_price") > 0)
+    return df.select(_ts(df, "underlying_date", "underlying_ms_of_day").alias("ts"), pl.lit(unit.root).alias("root"),
+                     pl.lit(unit.interval_ms, pl.Int32).alias("interval_ms"),
+                     pl.col("underlying_price").alias("price"), pl.lit(source).alias("source"))
 
 
 def continue_seq(df: pl.DataFrame, counts: dict) -> pl.DataFrame:

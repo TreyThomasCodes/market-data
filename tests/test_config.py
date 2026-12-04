@@ -117,3 +117,11 @@ def test_bad_int(tmp_path):
     p = write_env(tmp_path, "MD_CATALOG_PASSWORD=e\nMD_PORT=x\n")
     with pytest.raises(ConfigError, match="MD_PORT"):
         load_settings(p, environ={})
+
+
+def test_duckdb_memory_limit(tmp_path):
+    p = write_env(tmp_path, "MD_CATALOG_PASSWORD=x\n")
+    assert load_settings(p, environ={}).duckdb_memory_limit == "2GB"
+    assert load_settings(p, environ={"MD_DUCKDB_MEMORY_LIMIT": "512MB"}).duckdb_memory_limit == "512MB"
+    with pytest.raises(ConfigError, match="MD_DUCKDB_MEMORY_LIMIT"):
+        load_settings(p, environ={"MD_DUCKDB_MEMORY_LIMIT": "lots"})

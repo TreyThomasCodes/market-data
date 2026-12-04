@@ -56,6 +56,7 @@ class Kind(str, Enum):
 class Asset(str, Enum):
     OPTION = "option"
     STOCK = "stock"
+    INDEX = "index"  # a cash index's level: calculated in regular hours only
 
 
 class CalendarError(Exception):
@@ -336,6 +337,8 @@ class Calendar:
             return []
         open_, close = self.hours(trade_date)
         S = lambda name, a, b: Session(trade_date, name, a, b)
+        if asset is Asset.INDEX:
+            return [S("rth", _at(trade_date, open_), _at(trade_date, close))]
         if asset is Asset.STOCK:
             return [S("pre", _at(trade_date, STOCK_PRE_START), _at(trade_date, open_)),
                     S("rth", _at(trade_date, open_), _at(trade_date, close)),
@@ -388,7 +391,7 @@ class Calendar:
         """Sessions for trade dates start..end (inclusive), one row each: root, trade_date, expiring, session,
         start, end (UTC). expiring None gives both the non-expiring and the expiring rows for options."""
         asset = Asset(asset)
-        flags = [False] if asset is Asset.STOCK else [False, True] if expiring is None else [expiring]
+        flags = [False] if asset is not Asset.OPTION else [False, True] if expiring is None else [expiring]
         rows = []
         for root in roots:
             for td in self.trading_days(start, end):

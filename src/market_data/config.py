@@ -18,6 +18,7 @@ from pathlib import Path
 
 DEFAULT_ENV_FILE = ".env"
 _COMPOSE_SPECIAL = re.compile(r"\$|\\|\s#")
+_MEMORY = re.compile(r"\d+(\.\d+)?\s*(MB|GB|MiB|GiB)")
 
 
 class ConfigError(Exception):
@@ -94,6 +95,10 @@ class Settings:
     host: str
     port: int
     thetadata_api_key: Secret | None
+    # DuckDB's memory limit; past it, work that can spill goes to data_dir/tmp/duckdb. DuckDB's own default is 80%
+    # of RAM, which it uses freely. A streamed unit's 1M-row batches fit under 256MB (README: Phase 3); 2GB leaves
+    # room for four at once plus reads.
+    duckdb_memory_limit: str = "2GB"
 
 
 def load_settings(env_file: str | os.PathLike | None = None, environ: dict[str, str] | None = None) -> Settings:
@@ -137,6 +142,10 @@ def load_settings(env_file: str | os.PathLike | None = None, environ: dict[str, 
             raise ConfigError("MD_DATA_DIR must be absolute when there's no env file")
         data_dir = base / data_dir
 
+    memory = get("MD_DUCKDB_MEMORY_LIMIT", "2GB")
+    if not _MEMORY.fullmatch(memory):
+        raise ConfigError("MD_DUCKDB_MEMORY_LIMIT must be like 512MB or 2GB")
+
     key = values.get("THETADATA_API_KEY")
     return Settings(
         data_dir=data_dir.resolve(),
@@ -148,4 +157,5 @@ def load_settings(env_file: str | os.PathLike | None = None, environ: dict[str, 
         host=get("MD_HOST", "127.0.0.1"),
         port=get_int("MD_PORT", "8780"),
         thetadata_api_key=Secret(key) if key else None,
+        duckdb_memory_limit=memory,
     )

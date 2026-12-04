@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .calendar import Kind
+from .calendar import Asset, Kind
 from .store import LAKE, Store
 
 CONTRACT = [("root", "VARCHAR NOT NULL"), ("expiration", "DATE NOT NULL"), ("strike", "DOUBLE NOT NULL"),
@@ -42,6 +42,7 @@ class Table:
     label: Kind | None     # how trade_date and session are assigned; None: the table has no time column
     time: str | None       # the column labels are computed from: ts, or bar_start for bars
     session: str | None = None  # a fixed session label: the session the figure applies to, whenever it's reported
+    asset: Asset = Asset.OPTION  # whose sessions label the rows
 
     @property
     def names(self) -> list[str]:
@@ -62,6 +63,12 @@ class Table:
         return keys
 
     @property
+    def label_inputs(self) -> list[str]:
+        """Besides the time, the columns labels are computed from: root, and for options the expiration (an
+        expiring contract's regular session can end earlier)."""
+        return ["root"] + (["expiration"] if "expiration" in self.names else [])
+
+    @property
     def partition_col(self) -> str:
         return "trade_date" if self.label else "date"
 
@@ -72,8 +79,8 @@ class Table:
                 f"ALTER TABLE {LAKE}.{self.name} SET PARTITIONED BY (year({p}), month({p}))"]
 
 
-def _t(name, label, time, *groups, session=None) -> Table:
-    return Table(name, tuple(c for g in groups for c in g), label, time, session)
+def _t(name, label, time, *groups, session=None, asset=Asset.OPTION) -> Table:
+    return Table(name, tuple(c for g in groups for c in g), label, time, session, asset)
 
 
 TABLES: dict[str, Table] = {t.name: t for t in [
@@ -100,6 +107,11 @@ TABLES: dict[str, Table] = {t.name: t for t in [
     # session its report time falls in.
     _t("option_open_interest", Kind.SNAPSHOT, "ts", TS, LABELS, CONTRACT, [("open_interest", "BIGINT NOT NULL")],
        UNIT, session="rth"),
+    # Index levels, rebuilt from the underlying price on one option contract's Greeks (index endpoints aren't on
+    # this account's tier): the level as of ts, at ts = when the underlying was priced. `source` names the contract
+    # (README: Phase 3, index levels).
+    _t("index_level", Kind.SNAPSHOT, "ts", TS, LABELS, [("root", "VARCHAR NOT NULL")], INTERVAL,
+       [("price", "DOUBLE NOT NULL"), ("source", "VARCHAR NOT NULL")], UNIT, asset=Asset.INDEX),
     # Contract lists: what ThetaData lists for a date (`list_type` trade or quote). No time of day, so no labels.
     _t("option_contracts", None, None, [("date", "DATE NOT NULL"), ("list_type", "VARCHAR NOT NULL")], CONTRACT,
        UNIT),

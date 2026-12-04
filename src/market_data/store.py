@@ -56,7 +56,10 @@ class Store:
         self.data_path.mkdir(parents=True, exist_ok=True)
         # ts is UTC inside (README: Time semantics). Set at connect so every cursor inherits it;
         # a session SET doesn't carry over to cursors.
-        con = duckdb.connect(config={"TimeZone": "UTC"})
+        spill = s.data_dir / "tmp" / "duckdb"
+        spill.mkdir(parents=True, exist_ok=True)
+        con = duckdb.connect(config={"TimeZone": "UTC", "memory_limit": s.duckdb_memory_limit,
+                                     "temp_directory": str(spill)})
         try:
             con.execute("INSTALL ducklake; INSTALL postgres; LOAD ducklake; LOAD postgres")
             # An unnamed secret is the default for postgres: ATTACHes. Keeps the password out of

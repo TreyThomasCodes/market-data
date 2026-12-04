@@ -149,3 +149,16 @@ def test_big_units_go_in_as_sorted_batches(lake, cal, tmp_path, monkeypatch):
         ranges = sorted(cur.execute("SELECT min(strike), max(strike) FROM read_parquet(?, filename=true) "
                                     "GROUP BY filename", [files]).fetchall())
     assert len(files) == 2 and ranges == [(5100.0, 5100.0), (5150.0, 5150.0)]
+
+
+def test_store_runs_under_the_configured_memory_limit(settings):
+    import dataclasses
+    s = Store(dataclasses.replace(settings, duckdb_memory_limit="300MB"))
+    s.attach()
+    try:
+        with s.cursor() as cur:
+            limit, spill = cur.execute("SELECT current_setting('memory_limit'), current_setting('temp_directory')"
+                                       ).fetchone()
+        assert limit.startswith("286") and spill == str(settings.data_dir / "tmp" / "duckdb")  # 300MB in MiB
+    finally:
+        s.close()
