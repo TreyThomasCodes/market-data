@@ -7,9 +7,9 @@ Done once, before storing (README: Fetching):
 - trade bars: `bar_start` = the row's time (ThetaData labels OHLC by bar start), `bar_end` = start + interval; bars
   with no trades are dropped (ThetaData fills them with 0.00 prices).
 
-Assumptions from ThetaDataDx's type stubs, to confirm on the first production fetch (README: Phase 3): column names
-as in the stubs; strikes in dollars; `right` as C/P or call/put; ms_of_day is wall-clock time (so the repeated hour
-when clocks go back is ambiguous; that raises until it's probed). Anything else unexpected raises IngestError
+Checked against production on 2026-12-04 (`spikes/phase3_live.py`): column names and types per kind, strikes in
+dollars, rights C/P, a `symbol` column on every frame. Still assumed: ms_of_day is wall-clock time, so the repeated
+hour when clocks go back is ambiguous and raises until it's probed. Anything else unexpected raises IngestError
 instead of storing a guess.
 """
 from __future__ import annotations
@@ -26,10 +26,10 @@ class IngestError(Exception):
 
 
 QUOTE_COLS = ["bid_size", "bid_exchange", "bid", "bid_condition", "ask_size", "ask_exchange", "ask", "ask_condition"]
-TRADE_COLS = ["sequence", "condition", "size", "exchange", "price", "condition_flags", "price_flags", "volume_type",
-              "records_back"]
-GREEKS_COLS = ["bid", "ask", "delta", "theta", "vega", "rho", "epsilon", "implied_volatility", "iv_error",
-               "implied_vol_source", "underlying_price"]
+TRADE_COLS = ["sequence", "ext_condition1", "ext_condition2", "ext_condition3", "ext_condition4", "condition", "size",
+              "exchange", "price"]
+GREEKS_COLS = ["bid", "ask", "delta", "theta", "vega", "rho", "epsilon", "lambda", "implied_volatility", "iv_error",
+               "underlying_price"]
 OHLC_COLS = ["open", "high", "low", "close", "volume", "count", "vwap"]
 RIGHTS = {"C": "C", "CALL": "C", "P": "P", "PUT": "P"}
 
@@ -59,6 +59,10 @@ def _ts(df: pl.DataFrame, date_col: str, ms_col: str) -> pl.Expr:
 
 def _contract(df: pl.DataFrame, unit: Unit) -> list[pl.Expr]:
     _need(df, ["expiration", "strike", "right"], unit.kind)
+    if "symbol" in df.columns:
+        other = df.filter(pl.col("symbol") != unit.root)["symbol"].unique().to_list()
+        if other:
+            raise IngestError(f"{unit.key}: rows for other roots {other[:5]}")
     rights = df["right"].cast(pl.String).str.to_uppercase()
     bad = rights.filter(~rights.is_in(list(RIGHTS)) | rights.is_null()).unique().to_list()
     if bad:
@@ -104,10 +108,9 @@ def convert(unit: Unit, raw: pl.DataFrame | None) -> pl.DataFrame:
                               _ts(raw, "date", "quote_ms_of_day").alias("quote_ts"))
         return _finish(df, unit)
     if k == "option_greeks":
-        _need(raw, ["date", "ms_of_day", "underlying_date", "underlying_ms_of_day", "lambda_", *GREEKS_COLS], k)
+        _need(raw, ["date", "ms_of_day", "underlying_date", "underlying_ms_of_day", *GREEKS_COLS], k)
         df = raw.with_columns(*_contract(raw, unit), _ts(raw, "date", "ms_of_day").alias("ts"),
                               _ts(raw, "underlying_date", "underlying_ms_of_day").alias("underlying_ts"),
-                              pl.col("lambda_").alias("lambda"),
                               pl.lit(unit.interval_ms, pl.Int32).alias("interval_ms"))
         return _finish(df, unit)
     if k == "option_ohlc":

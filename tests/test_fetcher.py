@@ -204,3 +204,13 @@ def test_a_bad_answer_stores_nothing(lake, cal):
     with pytest.raises(IngestError):
         f.ensure([unit()])
     assert split(lake, [unit()]) == ([], [unit()])
+
+
+def test_bar_window_ends_at_the_last_bar_starting_inside_it(cal):
+    _, _, kw = request_for(cal, Unit("option_ohlc", "SPXW", D, expiration=date(2024, 3, 15), interval_ms=900_000))
+    assert (kw["start_time"], kw["end_time"]) == ("09:30:00", "16:00:00")  # the 16:00-16:15 bar is the last
+
+
+def test_rows_for_another_root_are_refused():
+    with pytest.raises(IngestError, match="other roots"):
+        convert(unit(), raw_quotes().with_columns(symbol=pl.lit("SPX")))

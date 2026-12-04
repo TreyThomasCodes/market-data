@@ -60,6 +60,13 @@ def _check_belongs(t: Table, unit: Unit, df: pl.DataFrame) -> None:
         bad(pl.col("list_type") == unit.list_type, f"list_type other than {unit.list_type}")
 
 
+def labels(cal: Calendar, t: Table, frame: pl.DataFrame) -> pl.DataFrame:
+    """trade_date and session for `frame` (ts, root, expiration) under table `t`'s rule: the calendar's labels, with
+    the session fixed where the table says what session its figures apply to."""
+    out = cal.label_frame(frame, t.label).select("trade_date", "session")
+    return out.with_columns(session=pl.lit(t.session)) if t.session else out
+
+
 def prepare(cal: Calendar, unit: Unit, df: pl.DataFrame) -> pl.DataFrame:
     """The unit's frame as it's stored: checked, labelled, with unit_id, in the table's column order and sort."""
     t = TABLES[unit.kind]
@@ -72,10 +79,10 @@ def prepare(cal: Calendar, unit: Unit, df: pl.DataFrame) -> pl.DataFrame:
     if t.label:
         frame = df.select(pl.col(t.time).alias("ts"), "root", "expiration")
         try:
-            labels = cal.label_frame(frame, t.label).select("trade_date", "session")
+            lab = labels(cal, t, frame)
         except CalendarError as e:
             raise WriteError(f"{unit.key}: can't label: {e}") from None
-        df = df.with_columns(labels)
+        df = df.with_columns(lab)
     df = df.with_columns(pl.lit(unit.id, pl.Int64).alias("unit_id"))
     return df.select(t.names).sort(t.sort, maintain_order=True)
 
@@ -130,7 +137,7 @@ def check_labels(store: Store, cal: Calendar, table: str, start: date, end: date
             params=[start, end, t0, t1]).pl()
     if not df.height:
         return {"rows": 0, "mismatched": 0, "examples": []}
-    again = cal.label_frame(df.drop("trade_date", "session"), t.label)
+    again = labels(cal, t, df.drop("trade_date", "session"))
     df = df.with_columns(again.select(pl.col("trade_date").alias("want_trade_date"),
                                       pl.col("session").alias("want_session")))
     bad = df.filter((pl.col("trade_date") != pl.col("want_trade_date")) | (pl.col("session") != pl.col("want_session")))
@@ -171,7 +178,7 @@ def relabel_unit(store: Store, cal: Calendar, kind: str, unit_id: int, d: date) 
                 cur.execute("COMMIT")
                 return 0
             frame = df.select(pl.col(t.time).alias("ts"), "root", "expiration")
-            new = cal.label_frame(frame, t.label).select("trade_date", "session")
+            new = labels(cal, t, frame)
             moved = df.filter((df["trade_date"] != new["trade_date"]) | (df["session"] != new["session"])).height
             if not moved:
                 cur.execute("COMMIT")

@@ -5,7 +5,8 @@ Decisions), and `unit_id`, the fetch unit it came from, so a refetched unit repl
 time-zone aware (TIMESTAMPTZ, UTC inside): `ts` for events and snapshots, `bar_start` and `bar_end` for bars. Tables
 are partitioned by trade-date year and month; rows are written sorted by root, expiration, strike, right and time.
 
-Columns follow ThetaDataDx 0.9.0's records (its type stubs), converted at ingest in Phase 3: `date` + `ms_of_day`
+Columns follow what ThetaDataDx 0.9.0's to_polars() returned from production on 2026-12-04 (its type stubs
+differ for Greeks and trade-quotes), converted at ingest: `date` + `ms_of_day`
 become `ts`, rights become `C`/`P`, integer dates become DATE.
 """
 from __future__ import annotations
@@ -19,9 +20,11 @@ CONTRACT = [("root", "VARCHAR NOT NULL"), ("expiration", "DATE NOT NULL"), ("str
             ("right", "VARCHAR NOT NULL")]
 QUOTE = [("bid_size", "INTEGER"), ("bid_exchange", "SMALLINT"), ("bid", "DOUBLE"), ("bid_condition", "SMALLINT"),
          ("ask_size", "INTEGER"), ("ask_exchange", "SMALLINT"), ("ask", "DOUBLE"), ("ask_condition", "SMALLINT")]
-TRADE = [("sequence", "BIGINT"), ("condition", "SMALLINT"), ("size", "INTEGER"), ("exchange", "SMALLINT"),
-         ("price", "DOUBLE"), ("condition_flags", "INTEGER"), ("price_flags", "INTEGER"), ("volume_type", "INTEGER"),
-         ("records_back", "INTEGER")]
+# OPRA's sequence, as ThetaDataDx returns it: a signed 32-bit value, so it shows negative past 2^31 (seen
+# 2026-12-04: -958581185). Stored as returned.
+TRADE = [("sequence", "BIGINT"), ("ext_condition1", "SMALLINT"), ("ext_condition2", "SMALLINT"),
+         ("ext_condition3", "SMALLINT"), ("ext_condition4", "SMALLINT"), ("condition", "SMALLINT"), ("size", "INTEGER"),
+         ("exchange", "SMALLINT"), ("price", "DOUBLE")]
 LABELS = [("trade_date", "DATE NOT NULL"), ("session", "VARCHAR NOT NULL")]
 TS = [("ts", "TIMESTAMPTZ NOT NULL")]
 BAR = [("bar_start", "TIMESTAMPTZ NOT NULL"), ("bar_end", "TIMESTAMPTZ NOT NULL")]
@@ -35,6 +38,7 @@ class Table:
     columns: tuple[tuple[str, str], ...]
     label: Kind | None     # how trade_date and session are assigned; None: the table has no time column
     time: str | None       # the column labels are computed from: ts, or bar_start for bars
+    session: str | None = None  # a fixed session label: the session the figure applies to, whenever it's reported
 
     @property
     def names(self) -> list[str]:
@@ -65,8 +69,8 @@ class Table:
                 f"ALTER TABLE {LAKE}.{self.name} SET PARTITIONED BY (year({p}), month({p}))"]
 
 
-def _t(name, label, time, *groups) -> Table:
-    return Table(name, tuple(c for g in groups for c in g), label, time)
+def _t(name, label, time, *groups, session=None) -> Table:
+    return Table(name, tuple(c for g in groups for c in g), label, time, session)
 
 
 TABLES: dict[str, Table] = {t.name: t for t in [
@@ -81,16 +85,18 @@ TABLES: dict[str, Table] = {t.name: t for t in [
     _t("option_greeks", Kind.SNAPSHOT, "ts", TS, LABELS, CONTRACT, INTERVAL,
        [("bid", "DOUBLE"), ("ask", "DOUBLE"), ("delta", "DOUBLE"), ("theta", "DOUBLE"), ("vega", "DOUBLE"),
         ("rho", "DOUBLE"), ("epsilon", "DOUBLE"), ("lambda", "DOUBLE"), ("implied_volatility", "DOUBLE"),
-        ("iv_error", "DOUBLE"), ("implied_vol_source", "VARCHAR"), ("underlying_ts", "TIMESTAMPTZ"),
+        ("iv_error", "DOUBLE"), ("underlying_ts", "TIMESTAMPTZ"),
         ("underlying_price", "DOUBLE")], UNIT),
     # Trade bars [bar_start, bar_end); bars with no trades are dropped at ingest (README: Time semantics).
     _t("option_ohlc", Kind.EVENT, "bar_start", BAR, LABELS, CONTRACT, INTERVAL,
        [("open", "DOUBLE NOT NULL"), ("high", "DOUBLE NOT NULL"), ("low", "DOUBLE NOT NULL"),
         ("close", "DOUBLE NOT NULL"), ("volume", "BIGINT NOT NULL"), ("count", "INTEGER NOT NULL"),
         ("vwap", "DOUBLE")], UNIT),
-    # Open interest as reported (a snapshot at its report time).
+    # Open interest: ts is when it was reported (about 06:30 ET on D, so known only shortly before D's open); it's
+    # the count going into trade date D, so it's labelled D's regular session (Trey, 2026-12-04), not the GTH
+    # session its report time falls in.
     _t("option_open_interest", Kind.SNAPSHOT, "ts", TS, LABELS, CONTRACT, [("open_interest", "BIGINT NOT NULL")],
-       UNIT),
+       UNIT, session="rth"),
     # Contract lists: what ThetaData lists for a date (`list_type` trade or quote). No time of day, so no labels.
     _t("option_contracts", None, None, [("date", "DATE NOT NULL"), ("list_type", "VARCHAR NOT NULL")], CONTRACT,
        UNIT),

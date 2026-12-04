@@ -227,3 +227,16 @@ def test_label_check_finds_a_wrong_label(lake, cal):
     bad = check_labels(lake, cal, "option_quote", D, D)
     assert bad["mismatched"] == 8
     assert {e["want_session"] for e in bad["examples"]} == {"rth"}
+
+
+def test_open_interest_is_the_count_going_into_its_trade_date(lake, cal):
+    """Reported about 06:30 ET (inside GTH), but it applies to the start of D's regular session (Trey, 2026-12-04)."""
+    u = Unit("option_open_interest", "SPXW", D, expiration=date(2024, 3, 15))
+    at = datetime.combine(D, time(6, 30, 20), ET)
+    df = pl.DataFrame({"ts": [at], "root": "SPXW", "expiration": date(2024, 3, 15), "strike": 5100.0, "right": "C",
+                       "open_interest": 997}).with_columns(pl.col("ts").dt.convert_time_zone("UTC"))
+    write_unit(lake, cal, u, df)
+    with lake.cursor() as cur:
+        assert cur.execute(f"SELECT ts, trade_date, session FROM {LAKE}.option_open_interest").fetchall() == \
+            [(at, D, "rth")]
+    assert check_labels(lake, cal, "option_open_interest", D, D)["mismatched"] == 0

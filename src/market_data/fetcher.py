@@ -62,7 +62,12 @@ def request_for(cal: Calendar, unit: Unit) -> tuple[str, tuple, dict]:
         rth = [s for s in cal.sessions(unit.root, unit.date, unit.expiration, Asset.OPTION) if s.name == "rth"]
         if len(rth) != 1:
             raise CalendarError(f"{unit.key}: no regular session on {unit.date}")
-        kw["start_time"], kw["end_time"] = _hms(rth[0].start), _hms(rth[0].end)
+        end = rth[0].end
+        if unit.kind == "option_ohlc":
+            # ThetaData's end_time takes in the bar starting then; a bar belongs where it starts, so the last bar
+            # of the window starts one interval before its end (seen 2026-12-04: a 16:15 bar in a 16:15 window).
+            end -= timedelta(milliseconds=unit.interval_ms)
+        kw["start_time"], kw["end_time"] = _hms(rth[0].start), _hms(end)
     method = {
         "option_quote": "option_history_quote",
         "option_quote_tick": "option_history_quote",
