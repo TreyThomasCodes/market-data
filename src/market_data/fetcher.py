@@ -235,7 +235,8 @@ class Fetcher:
         self.fetch_one(listing, priority)
         with self.store.cursor() as cur:
             rows = cur.execute(f'SELECT DISTINCT expiration, strike FROM {LAKE}.option_contracts '
-                               'WHERE unit_id = ? AND "date" = ? ORDER BY 1, 2', [listing.id, unit.date]).fetchall()
+                               'WHERE unit_id = ? AND "date" = ? AND expiration >= ? ORDER BY 1, 2',
+                               [listing.id, unit.date, unit.date]).fetchall()
         if not rows:
             return write_unit(self.store, cal, unit, convert(unit, None))
         exp = rows[0][0]

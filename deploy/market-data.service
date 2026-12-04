@@ -1,0 +1,40 @@
+# The market-data service (README: Deployment). Install steps are in the README (Phase 4, systemd).
+#
+# Runs as its own user from its own virtual environment, whose Python is installed under /opt (a uv-managed Python
+# under a person's home isn't readable by the service user). Settings, the catalog password and API keys come from
+# /etc/market-data/env, readable only by that user; MD_HOST there is the box's LAN address, never 0.0.0.0.
+
+[Unit]
+Description=market-data: one store and HTTP API for market data
+Documentation=https://github.com/TreyThomasCodes/market-data
+# The catalog runs in the md-catalog container (restart policy unless-stopped).
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=exec
+User=market-data
+Group=market-data
+EnvironmentFile=/etc/market-data/env
+WorkingDirectory=/opt/market-data
+ExecStart=/opt/market-data/venv/bin/market-data
+Restart=on-failure
+RestartSec=10
+# Uvicorn finishes open responses on SIGTERM; the store waits for cursors in use, the jobs for their dates.
+TimeoutStopSec=60
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# The data directory (lake, streamed parts, DuckDB spill) is the only place it writes.
+ReadWritePaths=/opt/market-data/data
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
