@@ -2,7 +2,7 @@
 
 Trey's market-data service. It fetches data from every outside source once, keeps it in one store, and serves it to every client project through one HTTP API.
 
-**Status: Phase 2 (store) done 2026-11-24; Phase 3 (fetching from ThetaData) built and checked against production 2026-12-04, except when a date counts as complete (results due 2026-12-09); Phase 4 (the API and `md.py`) done 2026-12-04; install scripts written 2026-12-07, not yet run.** Trey settled the main choices on 2026-11-21 and 2026-11-22 (below and in Open questions, where each is marked). The order of work is in [Build plan](#build-plan).
+**Status: Phase 2 (store) done 2026-11-24; Phase 3 (fetching from ThetaData) built and checked against production 2026-12-04, except when a date counts as complete (results due 2026-12-09); Phase 4 (the API and `md.py`) done 2026-12-04; installed 2026-12-07, to be started after 2026-12-09 09:00 ET.** Trey settled the main choices on 2026-11-21 and 2026-11-22 (below and in Open questions, where each is marked). The order of work is in [Build plan](#build-plan).
 
 ## Why
 
@@ -226,7 +226,7 @@ DuckLake keeps a table as ordinary Parquet files plus a small SQL database, the 
 
 ## Deployment
 
-- **Service:** Python, under systemd as its own user `market-data` on the main box (Trey, 2026-12-07). Listens on 127.0.0.1 and the box's LAN address only, never all addresses; ufw allows its port from the LAN subnet only.
+- **Service:** Python, under systemd as its own user `market-data` on the main box (Trey, 2026-12-07). Listens on 127.0.0.1 and the box's LAN address only, never all addresses. There's no firewall on the box (Trey, 2026-12-07), so anything on the LAN can reach the API: there are no accounts (Deliberately left out), and a caller can read anything stored and queue fetches and jobs.
 - **Data:** Parquet under a data directory on local NVMe (git-ignored). Not on network storage, which slows every sweep.
 - **Catalog:** its own Postgres instance on the same box (Trey, 2026-11-21), so each query's catalog round trip stays local.
 - **Secrets:** `THETADATA_API_KEY`, the Alpaca and Alphanume keys, and event-source keys go in an environment file readable only by the service user. Never in the repo, never in logs.
@@ -340,7 +340,7 @@ Revised 2026-11-22 to match the decisions above. Each phase ends with a check th
     - It builds a release under `/opt/market-data/releases/<commit>/venv`: the dependencies exactly as `uv.lock` pins them, then the service from `git archive HEAD`, so uncommitted edits are never installed. `/opt/market-data/venv` points at the current release, and the last 3 are kept for rolling back.
     - It installs DuckDB's extensions (ducklake, postgres, icu) read-only into `/opt/market-data/duckdb-extensions` (`MD_DUCKDB_EXTENSION_DIR`), so the service never downloads one.
     - It writes `/etc/market-data/env` once (mode 600, owned by the service user): only the catalog settings and the ThetaData key from `.env`, plus the service's paths, and `MD_HOST` set to 127.0.0.1 and the LAN address (`MD_HOST` now takes a list, one socket each, and refuses 0.0.0.0).
-    - It installs the unit (`deploy/market-data.service`: read-only system and homes, writes only `/opt/market-data/data`) and adds the ufw rule. It doesn't enable or start the service.
+    - It installs the unit (`deploy/market-data.service`: read-only system and homes, writes only `/opt/market-data/data`) and, if ufw is enabled, allows the port from the LAN subnet only (it isn't on the main box). It doesn't enable or start the service.
   - `deploy/move-store.sh` moves the store once. DuckLake's catalog records the data directory as one absolute path, and every schema, table, data, delete and pending-deletion file path is relative to it (checked 2026-12-07). So the move is a rename on the same disk plus that one catalog row, tested on a scratch catalog first: reads and writes work after it. Without the row change, the attach is refused with a path-mismatch error, so nothing can write to the old place. The script refuses while the service runs, while any process has the store open, or if any catalog path is absolute.
   - Rehearsed without root, 2026-12-07: the packaging steps built a clean venv from the lock file, and a release of the working tree served `/status` and a chain on both 127.0.0.1 and the LAN address, with its extensions read-only and an empty HOME, without a ThetaData login.
   - After the move, the checkout can't open the real store: `.env` there still names the old path, and the attach refuses it. The service is the only door, as planned; tests use throwaway catalogs and aren't affected.
