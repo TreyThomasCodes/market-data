@@ -1,6 +1,10 @@
 """The one ThetaData production client the service shares (README: Fetching).
 
-- One login. A new login replaces any other session on the account in the same environment, so everything that
+- One login. A new login ends any other session on the account in the same environment (the server answers the old
+  one "Invalid session ID"). ThetaDataDx then logs in again and restarts the request from its first chunk, so two
+  clients both get their answers, but they keep ending each other's sessions and overlapping requests ran 6-14
+  times slower. A stream already running isn't cut off, so no chunk reaches a handler twice (spikes/session_limit.py,
+  session_overlap.py, session_restart.py; README: Phase 4). So everything in the service that
   talks to ThetaData, the calendar refresh included, goes through this client.
 - Slots: 4 requests in flight at most, bulk work at most 3 of them, so a long job never locks out a client that's
   waiting. Interactive requests waiting go first.
