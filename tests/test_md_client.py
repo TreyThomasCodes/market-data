@@ -20,7 +20,7 @@ from market_data.theta_client import ThetaClient
 
 from conftest import fake_fetch
 from test_fetcher import FakeClient
-from test_reads import D, D2, FakeMD, et
+from test_reads import D, D2, TODAY, FakeMD, et
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "client"))
 import md  # noqa: E402
@@ -71,7 +71,7 @@ def test_md_answers_frames(served):
 def test_md_raises_the_service_error(served):
     served(FakeMD())
     with pytest.raises(md.MDError) as e:
-        md.chain("SPXW", "2026-12-04")
+        md.chain("SPXW", TODAY)
     assert e.value.status == 409 and "incomplete" in e.value.message
 
 
@@ -106,7 +106,7 @@ def test_md_prefetch_and_wait(served):
     done = md.wait(j["id"], every=0.1, progress=False)
     assert done["state"] == "done" and done["fetched"] == 2
     with pytest.raises(md.MDError) as e:
-        md.prefetch(("chain", {"root": "SPXW", "date": "2026-12-04"}))
+        md.prefetch(("chain", {"root": "SPXW", "date": TODAY}))
     assert e.value.status == 409
     with pytest.raises(md.MDError) as e:
         md.job(12345)

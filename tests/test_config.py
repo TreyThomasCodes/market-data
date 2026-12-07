@@ -125,3 +125,16 @@ def test_duckdb_memory_limit(tmp_path):
     assert load_settings(p, environ={"MD_DUCKDB_MEMORY_LIMIT": "512MB"}).duckdb_memory_limit == "512MB"
     with pytest.raises(ConfigError, match="MD_DUCKDB_MEMORY_LIMIT"):
         load_settings(p, environ={"MD_DUCKDB_MEMORY_LIMIT": "lots"})
+
+
+def test_hosts_and_extension_dir(tmp_path):
+    p = write_env(tmp_path, "MD_CATALOG_PASSWORD=x\n")
+    s = load_settings(p, environ={})
+    assert s.hosts == ["127.0.0.1"] and s.duckdb_extension_dir is None
+    s = load_settings(p, environ={"MD_HOST": "127.0.0.1, 192.0.2.5", "MD_DUCKDB_EXTENSION_DIR": "/opt/x/ext"})
+    assert s.hosts == ["127.0.0.1", "192.0.2.5"] and str(s.duckdb_extension_dir) == "/opt/x/ext"
+    for bad in ("0.0.0.0", "127.0.0.1,0.0.0.0", "::"):
+        with pytest.raises(ConfigError, match="MD_HOST"):
+            load_settings(p, environ={"MD_HOST": bad})
+    with pytest.raises(ConfigError, match="absolute"):
+        load_settings(p, environ={"MD_DUCKDB_EXTENSION_DIR": "ext"})

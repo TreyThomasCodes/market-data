@@ -26,7 +26,7 @@ def timed(label, fn, *a, **k):
 def main():
     c = timed("chain 2024-03-14 12:00, nearest expiration", md.chain, "SPXW", "2024-03-14", "12:00")
     print("  expirations", c["expiration"].unique().to_list(), "ts", c["ts"].unique().to_list())
-    timed("  same chain at 15:30 (from the store)", md.chain, "SPXW", "2024-03-14", "15:30")
+    timed("  same chain at 14:00 (from the store)", md.chain, "SPXW", "2024-03-14", "14:00")
     five = timed("chain 2024-03-14 at 5m, 5100-5200 calls", md.chain, "SPXW", "2024-03-14", interval="5m",
                  strike_min=5100, strike_max=5200, right="C")
     print("  first/last ts", five["ts"].min(), five["ts"].max(), "rows per contract",

@@ -162,3 +162,26 @@ def test_store_runs_under_the_configured_memory_limit(settings):
         assert limit.startswith("286") and spill == str(settings.data_dir / "tmp" / "duckdb")  # 300MB in MiB
     finally:
         s.close()
+
+
+def test_store_loads_extensions_from_the_configured_directory(settings, tmp_path):
+    """The installed service never downloads: its extensions sit in a directory filled at install time."""
+    import dataclasses
+    import shutil
+    from pathlib import Path
+    import duckdb
+    ext = tmp_path / "ext"
+    src = Path(duckdb.connect().execute("SELECT current_setting('extension_directory')").fetchone()[0] or
+               Path.home() / ".duckdb" / "extensions")
+    shutil.copytree(src, ext)
+    for p in [ext, *ext.rglob("*")]:
+        p.chmod(p.stat().st_mode & ~0o222)  # read-only, as under the service: INSTALL mustn't need to write
+    s = Store(dataclasses.replace(settings, duckdb_extension_dir=ext))
+    s.attach()
+    try:
+        with s.cursor() as cur:
+            assert cur.execute("SELECT current_setting('extension_directory')").fetchone()[0] == str(ext)
+            assert cur.execute("SELECT count(*) FROM duckdb_extensions() WHERE loaded AND extension_name IN "
+                               "('ducklake', 'postgres_scanner')").fetchone()[0] == 2
+    finally:
+        s.close()

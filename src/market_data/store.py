@@ -58,8 +58,10 @@ class Store:
         # a session SET doesn't carry over to cursors.
         spill = s.data_dir / "tmp" / "duckdb"
         spill.mkdir(parents=True, exist_ok=True)
-        con = duckdb.connect(config={"TimeZone": "UTC", "memory_limit": s.duckdb_memory_limit,
-                                     "temp_directory": str(spill)})
+        config = {"TimeZone": "UTC", "memory_limit": s.duckdb_memory_limit, "temp_directory": str(spill)}
+        if s.duckdb_extension_dir:  # filled at install time; INSTALL below is then a no-op
+            config["extension_directory"] = str(s.duckdb_extension_dir)
+        con = duckdb.connect(config=config)
         try:
             con.execute("INSTALL ducklake; INSTALL postgres; LOAD ducklake; LOAD postgres")
             # An unnamed secret is the default for postgres: ATTACHes. Keeps the password out of

@@ -17,6 +17,7 @@ from conftest import fake_fetch
 from test_fetcher import FakeClient, Result, ms
 
 D = date(2024, 3, 14)
+TODAY = datetime.now(ET).date().isoformat()  # never complete yet
 D2 = date(2024, 3, 15)
 HALF = date(2024, 11, 29)
 STRIKES = (5100.0, 5150.0)
@@ -195,7 +196,7 @@ def test_nothing_matching_is_an_empty_answer_with_columns(client):
 
 
 @pytest.mark.parametrize("path,params,status,text", [
-    ("/chain", dict(root="SPXW", date="2026-12-04"), 409, "may still be incomplete"),
+    ("/chain", dict(root="SPXW", date=TODAY), 409, "may still be incomplete"),
     ("/chain", dict(date="2024-03-14"), 400, "root is required"),
     ("/chain", dict(root="SPXW", date="2024-03-14", session="gth"), 400, "only rth"),
     ("/chain", dict(root="SPXW", date="2024-03-14", interval="7m"), 400, "dividing"),
@@ -276,7 +277,7 @@ def test_a_job_goes_on_past_a_failed_date(settings):
 
 
 @pytest.mark.parametrize("body,status,text", [
-    ({"requests": [{"call": "chain", "params": {"root": "SPXW", "date": "2026-12-04"}}]}, 409, "request 0"),
+    ({"requests": [{"call": "chain", "params": {"root": "SPXW", "date": TODAY}}]}, 409, "request 0"),
     ({"requests": [{"call": "sql", "params": {}}]}, 400, "call"),
     ({"requests": [{"call": "chain", "params": {"date": "2024-03-14"}}]}, 400, "root is required"),
     ({"requests": []}, 400, "requests"),

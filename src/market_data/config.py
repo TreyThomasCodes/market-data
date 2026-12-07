@@ -92,13 +92,20 @@ class Settings:
     catalog_user: str
     catalog_db: str
     catalog_password: Secret
-    host: str
+    host: str  # one address, or several comma-separated (e.g. 127.0.0.1 and the LAN address); never 0.0.0.0
     port: int
     thetadata_api_key: Secret | None
     # DuckDB's memory limit; past it, work that can spill goes to data_dir/tmp/duckdb. DuckDB's own default is 80%
     # of RAM, which it uses freely. A streamed unit's 1M-row batches fit under 256MB (README: Phase 3); 2GB leaves
     # room for four at once plus reads.
     duckdb_memory_limit: str = "2GB"
+    # Where DuckDB keeps its extensions (ducklake, postgres, icu). Unset: its default under the user's home. The
+    # installed service points it at a directory filled at install time (deploy/install.sh), so it never downloads.
+    duckdb_extension_dir: Path | None = None
+
+    @property
+    def hosts(self) -> list[str]:
+        return [h.strip() for h in self.host.split(",") if h.strip()]
 
 
 def load_settings(env_file: str | os.PathLike | None = None, environ: dict[str, str] | None = None) -> Settings:
@@ -146,6 +153,13 @@ def load_settings(env_file: str | os.PathLike | None = None, environ: dict[str, 
     if not _MEMORY.fullmatch(memory):
         raise ConfigError("MD_DUCKDB_MEMORY_LIMIT must be like 512MB or 2GB")
 
+    host = get("MD_HOST", "127.0.0.1")
+    if any(h.strip() in ("0.0.0.0", "::", "") for h in host.split(",")):
+        raise ConfigError("MD_HOST must name addresses to listen on (127.0.0.1, the LAN address), not all of them")
+    ext = values.get("MD_DUCKDB_EXTENSION_DIR")
+    if ext and not Path(ext).is_absolute():
+        raise ConfigError("MD_DUCKDB_EXTENSION_DIR must be absolute")
+
     key = values.get("THETADATA_API_KEY")
     return Settings(
         data_dir=data_dir.resolve(),
@@ -154,8 +168,9 @@ def load_settings(env_file: str | os.PathLike | None = None, environ: dict[str, 
         catalog_user=get("MD_CATALOG_USER", "market_data"),
         catalog_db=get("MD_CATALOG_DB", "md_catalog"),
         catalog_password=Secret(get("MD_CATALOG_PASSWORD")),
-        host=get("MD_HOST", "127.0.0.1"),
+        host=host,
         port=get_int("MD_PORT", "8780"),
         thetadata_api_key=Secret(key) if key else None,
         duckdb_memory_limit=memory,
+        duckdb_extension_dir=Path(ext) if ext else None,
     )

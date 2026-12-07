@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import socket
 import sys
 
 import uvicorn
@@ -16,7 +17,20 @@ def main() -> None:
         settings = load_settings()
     except ConfigError as e:
         sys.exit(f"market-data: {e}")
-    uvicorn.run(create_app(settings), host=settings.host, port=settings.port, log_config=None)
+    hosts = settings.hosts
+    if len(hosts) == 1:
+        uvicorn.run(create_app(settings), host=hosts[0], port=settings.port, log_config=None)
+        return
+    # Several addresses (127.0.0.1 for clients on this box, the LAN address for the rest): one socket each.
+    socks = []
+    for h in hosts:
+        fam = socket.AF_INET6 if ":" in h else socket.AF_INET
+        sock = socket.socket(fam, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((h, settings.port))
+        socks.append(sock)
+    server = uvicorn.Server(uvicorn.Config(create_app(settings), log_config=None))
+    server.run(sockets=socks)
 
 
 if __name__ == "__main__":
