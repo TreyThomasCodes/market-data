@@ -4,6 +4,11 @@ At each check time (ET), logs in once to production (ThetaDataDx 0.9.0), pulls a
 date and records row counts, last timestamps and a checksum per request, or the error. Changes between checks show
 when the data stops moving; errors show the documented 00:00-01:45 ET "previous day isn't available" window.
 Runs until the last check time, sleeping in between. Usage: date_completeness.py YYYYMMDD OUT.jsonl [now]   (now: one check immediately, to test)
+
+Resumable (2026-12-09, after two runs were lost to the box going down): on start it reads OUT, skips checks already
+recorded, and takes back the contracts chosen at the first check, so every check asks for the same contracts. A
+check missed while the process was down is skipped and shows as absent; the first check after a restart is marked
+`resumed`. Meant to run under a systemd user service that restarts it and starts it at boot.
 """
 import datetime as dt, json, os, sys, time, zoneinfo
 import polars as pl
@@ -91,14 +96,27 @@ def main():
     if sys.argv[3:] == ["now"]:
         rec = check(dt.datetime.now(ET))
         print(json.dumps(rec, indent=1)); return
+    done = set()
+    if os.path.exists(OUT):
+        for line in open(OUT):
+            if line.strip():
+                r = json.loads(line)
+                done.add(r["check_et"])
+                if not state and r.get("contracts", {}).get("spxw"):
+                    state.update(r["contracts"])
+    resumed = bool(done)
     for at in CHECKS:
         now = dt.datetime.now(ET)
-        if at < now - dt.timedelta(minutes=5):
+        if at.isoformat() in done or at < now - dt.timedelta(minutes=5):
             continue
         time.sleep(max(0, (at - now).total_seconds()))
         rec = check(at)
+        if resumed:
+            rec["resumed"], resumed = True, False
         with open(OUT, "a") as f:
             f.write(json.dumps(rec) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
         print(at.strftime("%a %H:%M ET"), {k: (v.get("rows"), v.get("error")) if isinstance(v, dict) and k not in
               ("contracts",) else v for k, v in rec.items() if k not in ("check_et", "started")}, flush=True)
 
