@@ -4,7 +4,11 @@
   fetch (single flight).
 - The ThetaData call covers the unit's window: regular hours from the calendar for the root, date and expiration
   (16:15 or 16:00, 13:00/13:15 on half days), since ThetaDataDx's own default is 09:30-16:00.
-- NotFound is an empty answer and is stored as one, so it isn't asked again.
+- NotFound is an empty answer and is stored as one, so it isn't asked again. Except near the newest complete date:
+  there, before a NotFound is stored, a probe asks for the date's SPXW trade list (one call per date, remembered
+  once it answers). If the probe finds nothing on a trading day too, ThetaData isn't serving the date yet and the
+  fetch fails with `NotYetServed` (409) instead of storing an empty day for good. Seen 2026-12-15: every request
+  for the previous day answered NotFound from 00:15 to at least 01:40 ET (README: Phase 3, date completeness).
 - Big answers (ticks, trade-quotes, anything finer than a minute) are streamed: each chunk is converted, labelled
   and written to a temporary Parquet part as it arrives, then the parts go in with the coverage row in one
   transaction. A whole buffered answer can pass 100 MB for a single contract's ticks (README: Phase 3).
@@ -12,9 +16,11 @@
   option root (fetched and stored first if missing), the nearest expiration at its median traded strike, a call.
   Every listed contract carries the same underlying price each second (README: Phase 3), so the choice only needs
   a contract that's listed and quoted that day; `source` records it.
-- A date that may still be incomplete isn't stored. When a date is complete is still open (README: Open questions;
-  the date-completeness monitor); until it's settled, only dates before yesterday are stored before 02:00 ET and
-  before today after that (ThetaData: previous-day data can be missing 00:00-01:45 ET).
+- A date that may still be incomplete isn't stored: yesterday is stored from 03:00 ET, before that only the day
+  before. From the date-completeness monitor (README: Phase 3): for trade date 2026-12-14, regular-hours rows were
+  all in by 16:20 ET, but ThetaData rewrote 1m quote values overnight (same rows, new values) and served nothing
+  for the date 00:15-01:40 ET; at 02:30 ET it was final, unchanged through 12-16. 03:00 leaves margin past 02:30.
+  One date's evidence.
 """
 from __future__ import annotations
 
@@ -37,12 +43,18 @@ from .writer import prepare, write_unit, write_unit_parts
 
 log = logging.getLogger(__name__)
 
-COMPLETE_AFTER = time(2, 0)  # provisional; see the module docstring
+COMPLETE_AFTER = time(3, 0)  # see the module docstring
+RECENT_DAYS = 7  # a NotFound for a date this close to the newest complete one is probed before it's stored
+PROBE_ROOT = "SPXW"  # its trade list is never empty on a trading day
 INDEX_SOURCES = {"SPX": "SPXW"}  # index -> the option root its levels come from
 
 
 class NotStorable(Exception):
     """The unit's date may still be incomplete, so it can't be stored yet."""
+
+
+class NotYetServed(NotStorable):
+    """ThetaData answers NotFound for a whole recent trading day: it isn't serving the date yet. Try later."""
 
 
 def last_complete(now: datetime) -> date:
@@ -120,6 +132,7 @@ class Fetcher:
         self._pool = ThreadPoolExecutor(max_workers=SLOTS, thread_name_prefix="fetch")
         self.fetched = 0
         self.shared = 0
+        self._served: set[date] = set()  # recent dates the probe found served
 
     def close(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
@@ -187,11 +200,28 @@ class Fetcher:
             n = self._fetch_streamed(cal, unit, method, args, kw, priority)
         else:
             got = self.theta.call(method, *args, priority=priority, **kw)
+            if got is None:
+                self._check_served(cal, unit, priority)
             raw = None if got is None else got.to_polars()
             n = write_unit(self.store, cal, unit, convert(unit, raw))
         self.fetched += 1
         log.info("stored %s: %d row(s)", unit.key, n)
         return n
+
+    def _check_served(self, cal: Calendar, unit: Unit, priority: Priority) -> None:
+        """Before a NotFound is stored as empty: raise NotYetServed if ThetaData isn't serving the unit's date yet
+        (module docstring). Only recent trading days are probed."""
+        d = unit.date
+        if d in self._served or not cal.is_trading(d) or d < last_complete(self.now()) - timedelta(days=RECENT_DAYS):
+            return
+        probe = unit.kind == "option_contracts" and unit.root == PROBE_ROOT and unit.list_type == "trade"
+        got = None if probe else self.theta.call("option_list_contracts", "trade", d, symbol=PROBE_ROOT,
+                                                 priority=priority)
+        if got is None or got.to_polars().height == 0:
+            raise NotYetServed(f"{unit.key}: ThetaData has nothing for {d} yet (it rebuilds the previous day "
+                               "overnight); try again later")
+        with self._lock:
+            self._served.add(d)
 
     def _fetch_streamed(self, cal: Calendar, unit: Unit, method: str, args: tuple, kw: dict,
                         priority: Priority) -> int:
@@ -220,6 +250,8 @@ class Fetcher:
 
         try:
             found = self.theta.stream(method, *args, handler=handler, reset=reset, priority=priority, **kw)
+            if not found:
+                self._check_served(cal, unit, priority)
             if not found or not parts:
                 return write_unit(self.store, cal, unit, convert(unit, None))
             log.info("%s: %d row(s) in %d chunk(s)", unit.key, sum(p[1] for p in parts), len(parts))
@@ -248,6 +280,8 @@ class Fetcher:
         got = self.theta.call("option_history_greeks_first_order", src, exp, date=unit.date, strike=f"{strike:g}",
                               right="C", interval=interval_str(unit.interval_ms), start_time=_hms(rth[0].start),
                               end_time=_hms(rth[0].end), priority=priority)
+        if got is None:
+            self._check_served(cal, unit, priority)
         source = f"{src} {exp.isoformat()} {strike:g} C"
         df = convert_index(unit, None if got is None else got.to_polars(), src, source)
         return write_unit(self.store, cal, unit, df)

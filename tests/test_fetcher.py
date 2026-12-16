@@ -9,7 +9,7 @@ import pytest
 import thetadatadx as tdx
 
 from market_data.calendar import ET
-from market_data.fetcher import Fetcher, NotStorable, interval_str, last_complete, request_for
+from market_data.fetcher import Fetcher, NotStorable, NotYetServed, interval_str, last_complete, request_for
 from market_data.ingest import IngestError, convert
 from market_data.store import LAKE, Store
 from market_data.tables import ensure_tables
@@ -61,6 +61,19 @@ class FakeMD:
         return Result(self.answer(kw))
 
 
+class ProbedMD(FakeMD):
+    """Quotes NotFound; the probe (SPXW's trade list) answers `listed` rows, or NotFound for 0."""
+    def __init__(self, listed):
+        super().__init__(None)
+        self.listed, self.probes = listed, []
+
+    def option_list_contracts(self, list_type, d, symbol):
+        self.probes.append((list_type, d, symbol))
+        if not self.listed:
+            raise tdx.NotFoundError("nothing")
+        return Result(pl.DataFrame({"root": ["SPXW"] * self.listed}))
+
+
 class FakeClient:
     def __init__(self, md):
         self.market_data = md
@@ -104,10 +117,10 @@ def test_request_covers_regular_hours_from_the_calendar(cal):
     assert [interval_str(x) for x in (1000, 60_000, 900_000, 250)] == ["1s", "1m", "15m", "250ms"]
 
 
-def test_last_complete_date_is_conservative():
+def test_yesterday_is_complete_from_three_et():
     at = lambda h, m: datetime.combine(date(2026, 11, 24), time(h, m), ET)
-    assert last_complete(at(1, 59)) == date(2026, 11, 22)
-    assert last_complete(at(2, 0)) == date(2026, 11, 23)
+    assert last_complete(at(2, 59)) == date(2026, 11, 22)
+    assert last_complete(at(3, 0)) == date(2026, 11, 23)
 
 
 # ---------------------------------------------------------------- conversions
@@ -188,6 +201,45 @@ def test_not_found_is_stored_as_empty_and_not_asked_again(lake, cal):
     f.ensure([u])
     assert len(md.calls) == 1
     assert split(lake, [u]) == ([u], [])
+
+
+RECENT = date(2026, 11, 20)  # a trading day three days before NOW's newest complete date
+
+
+def test_not_found_on_a_recent_day_thetadata_isnt_serving_stores_nothing(lake, cal):
+    md = ProbedMD(listed=0)
+    f = fetcher(lake, cal, md)
+    u = unit(d=RECENT, exp=RECENT)
+    with pytest.raises(NotYetServed, match="2026-11-20"):
+        f.ensure([u])
+    assert split(lake, [u]) == ([], [u])
+    assert md.probes == [("trade", RECENT, "SPXW")]
+
+
+def test_not_found_on_a_recent_day_that_is_served_is_stored_empty_and_probed_once(lake, cal):
+    md = ProbedMD(listed=3)
+    f = fetcher(lake, cal, md)
+    a, b = unit(d=RECENT, exp=RECENT, strike=5100.0, right="C"), unit(d=RECENT, exp=RECENT, strike=5150.0, right="C")
+    f.ensure([a])
+    f.ensure([b])
+    assert split(lake, [a, b]) == ([a, b], [])
+    assert len(md.probes) == 1
+
+
+def test_the_probe_unit_itself_not_found_is_not_served(lake, cal):
+    md = ProbedMD(listed=0)
+    f = fetcher(lake, cal, md)
+    u = Unit("option_contracts", "SPXW", RECENT, list_type="trade")
+    with pytest.raises(NotYetServed):
+        f.ensure([u])
+    assert md.probes == [("trade", RECENT, "SPXW")]  # asked once, as the unit; no separate probe
+
+
+def test_old_dates_are_not_probed(lake, cal):
+    md = ProbedMD(listed=0)
+    f = fetcher(lake, cal, md)
+    f.ensure([unit()])  # 2024: NotFound is stored as empty, as always
+    assert md.probes == []
 
 
 def test_recent_dates_are_not_stored(lake, cal):

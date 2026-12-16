@@ -2,7 +2,7 @@
 
 Trey's market-data service. It fetches data from every outside source once, keeps it in one store, and serves it to every client project through one HTTP API.
 
-**Status: Phase 2 (store) done 2026-11-24; Phase 3 (fetching from ThetaData) built and checked against production 2026-12-04, except when a date counts as complete (results due 2026-12-16); Phase 4 (the API and `md.py`) done 2026-12-04; installed 2026-12-07, to be started after 2026-12-09 09:00 ET.** Trey settled the main choices on 2026-11-21 and 2026-11-22 (below and in Open questions, where each is marked). The order of work is in [Build plan](#build-plan).
+**Status: Phase 2 (store) done 2026-11-24; Phase 3 (fetching from ThetaData) built and checked against production 2026-12-04, date completeness settled 2026-12-16; Phase 4 (the API and `md.py`) done 2026-12-04; installed and started 2026-12-07.** Trey settled the main choices on 2026-11-21 and 2026-11-22 (below and in Open questions, where each is marked). The order of work is in [Build plan](#build-plan).
 
 ## Why
 
@@ -63,7 +63,7 @@ The service is the only writer. The one exception is reading a Parquet file by h
 **Coverage.** A DuckLake table records each unit fetched, when, and its row count, committed with the unit's rows. Empty answers count, so weekends, holidays and delisted names are never fetched twice. To refetch something a source has corrected, delete its coverage row. There's no version history.
 
 **Freshness.**
-- **Today isn't stored.** Requests for a date whose data isn't complete yet pass through uncached. When a date counts as complete is open (see Open questions).
+- **Today isn't stored.** Requests for a date whose data isn't complete yet pass through uncached. A date counts as complete from 03:00 ET the next day (see Open questions: When a date is complete).
 - **Recent Alphanume rows** refetch once older than a set age.
 - **Kept forever:** past dates of everything else.
 
@@ -290,10 +290,10 @@ Revised 2026-11-22 to match the decisions above. Each phase ends with a check th
   5. 1-second data and ticks per contract, and `trade_quote`.
   6. Index levels from Greeks.
 - Done when: the SPXW 0DTE chain for 2024-03-14 at 1 minute is fetched once, answered from the store the second time, and matches the probe (135,286 rows).
-- **Built 2026-11-24 to 2026-12-04; every kind checked against production.** Left: when a date counts as complete (the monitor's results, 2026-12-09), and outage behaviour, which can't be probed on demand. First built and tested without a login (a fake ThetaDataDx client raising its real exception classes):
+- **Built 2026-11-24 to 2026-12-04; every kind checked against production.** Left: outage behaviour, which can't be probed on demand. First built and tested without a login (a fake ThetaDataDx client raising its real exception classes):
   - `theta_client.py`: one production client for the whole service, the calendar refresh included (a second login ends the first's session; ThetaDataDx recovers, slowly: Phase 4, two logins). ThetaDataDx's pool is fixed at 4 and its own bulk sharding is off, so a unit is one request in the server's order. Slots: 4 in flight, bulk at most 3, waiting interactive requests first. `NotFoundError` is an empty answer; `RateLimitError` is retried and never counts as an outage (ThetaDataDx retries it up to 20 times first); `UnavailableError`, `NetworkError` and `DeadlineExceededError` are retried with backoff, and 3 within 60 s pause every request while one `calendar_year` probe runs every 90 s until it answers; anything else is raised. `/status` shows the client's state.
   - `ingest.py`: conversions from ThetaDataDx frames for every Phase 2 table (columns as its type stubs give them). Anything unexpected (a missing column, an unknown right, strikes that look like 1/1000ths) raises, and nothing is stored.
-  - `fetcher.py`: a unit's call covers regular hours from the calendar (09:30 to 16:00 expiring, 16:15 not, 13:00/13:15 on half days), since ThetaDataDx defaults to 09:30-16:00. Missing units are fetched 4 at a time, duplicates share one fetch, and NotFound is stored as an empty unit. Dates that may be incomplete aren't stored: until the completeness rule is set, nothing after yesterday, or the day before before 02:00 ET.
+  - `fetcher.py`: a unit's call covers regular hours from the calendar (09:30 to 16:00 expiring, 16:15 not, 13:00/13:15 on half days), since ThetaDataDx defaults to 09:30-16:00. Missing units are fetched 4 at a time, duplicates share one fetch, and NotFound is stored as an empty unit, except on a recent trading day ThetaData isn't serving yet (a probe of the date's SPXW trade list also finds nothing): then nothing is stored and the request gets a 409. Dates that may be incomplete aren't stored: until the completeness rule is set, nothing after yesterday, or the day before before 02:00 ET.
   - **Checked against production, 2026-12-04** (`spikes/phase3_live.py`, output kept under `data/spikes/phase3_live/`). **The done-check passes:** the SPXW 0DTE chain for 2024-03-14 at 1 minute was fetched in one request, answered from the store the second time with no request (also from a separate process later), 135,286 rows as probed, labels consistent (346 rows at 09:30:00 `closed`, 134,940 `rth`). One answer of each kind converts and labels:
     - Strikes are in dollars, rights `C`/`P`, dates `Int32` YYYYMMDD, and every frame carries a `symbol` column (checked against the unit's root). An `end_time` of 16:00:00 includes the 16:00:00 row (346 of them).
     - The stubs were wrong for two kinds. Greeks: the column is `lambda`, and there's no `implied_vol_source`. Trade-quotes: `ext_condition1`–`4` are there, and `condition_flags`, `price_flags`, `volume_type` and `records_back` aren't. Tables and conversions follow what production returned; the two tables (still empty) were recreated.
@@ -352,13 +352,12 @@ Revised 2026-11-22 to match the decisions above. Each phase ends with a check th
 **Phase 6: Operations**
 - Backups to the TrueNAS `backups` share, once the share setup is ready.
 - The merge schedule, after the merge spike.
-- The freshness rule, after the date-completeness results.
+- The freshness rule, now that date completeness is settled.
 - The main backtest universe's fill as a job (about 90 hours).
 - The research repo's rule changes to "all data through `md.py`".
 
 **Spikes and when they're needed**
 - Merge sizes and grace period: before Phase 2's upkeep code.
-- Date completeness: before Phase 6's freshness rule. It's running now.
 - Alpaca: before Phase 5.
 - Expiring ETF options after 16:00, and when each ETF joined the 16:15 group: before the Phase 1 rules for those products are final.
 
@@ -388,7 +387,7 @@ Revised 2026-11-22 to match the decisions above. Each phase ends with a check th
   - **Accepted:** a `seq` column on quote ticks, numbering them per contract and day in the order ThetaData returns them. ThetaData support (Discord, 2026-08-17): "the quotes are listed in the order they are received. No sequence number is available for the quote." Up to 16 share a millisecond, and ThetaData's own snapshots follow that order, so it has to survive sorting and merges. Trades carry OPRA's `sequence` already.
   - **Accepted:** ThetaDataDx's streaming interface above its ~100 MB warning.
   - **Accepted:** Starlette on uvicorn, with each response's headers and body sent in one write.
-- **When a date is complete:** with no EOD report to wait for, the service needs its own rule. Being measured: `spikes/date_completeness.py` watches a trade date at 18 checks from 10:30 ET that day to 09:00 ET two days later (row counts, last timestamps, checksums, errors). The run for 2026-11-23 was lost (its output was in a temporary folder cleared by a reboot on 2026-12-01). The run for 2026-12-07 was lost too: the box crashed at 11:56 CST that day, after its first check (kernel memory corruption that began during a system upgrade, nothing to do with the service), and stayed down until 2026-12-09. The monitor now resumes from its own output (skipping checks already recorded and reusing the contracts chosen at the first check) and runs as a systemd user service that restarts it and starts it at boot. It's running for Monday 2026-12-14, results by 2026-12-16 09:00 ET, kept under `data/spikes/completeness/`. The service stores nothing after yesterday until this settles. ThetaData files the evening GTH session under the calendar date until 23:59, and its docs say "data from the previous day isn't available from 00:00 ET to 01:45 ET".
+- **When a date is complete: settled 2026-12-16, from one date.** No EOD report to wait for, so the service needs its own rule. `spikes/date_completeness.py` watched trade date 2026-12-14 at 18 checks from 10:30 ET that day to 09:00 ET on 12-16 (row counts, first/last timestamps, checksums, errors; output under `data/spikes/completeness/`). Regular-hours SPY ticks and SPXW 0DTE 15m bars were final by 16:20 ET. SPXW 0DTE 1m quotes had all their rows by 16:20 but their values were rewritten overnight (same 223,652 rows, a different checksum at 02:30). Every request for the date answered NotFound from 00:15 to 01:40 ET (ThetaData's docs: "data from the previous day isn't available from 00:00 ET to 01:45 ET"), the 01:50 check couldn't connect, and at 02:30 the first answer took 131 s against about 1 s otherwise. From 02:30 nothing changed through 12-16 09:00. Full-day requests also grow through that evening's GTH session, which ThetaData files under the calendar date until 23:59. **Rule:** yesterday is complete from 03:00 ET (margin past 02:30). Because a NotFound during a late rebuild would otherwise be stored as an empty day for good, a NotFound on a recent trading day is checked against the date's SPXW trade list first (`fetcher.py`). Earlier runs were lost: 2026-11-23's output was in a temporary folder cleared by a reboot, and 2026-12-07's run died when the box crashed after its first check (kernel memory corruption that began during a system upgrade). The monitor now resumes from its own output and runs as a systemd user service.
 - **Backups: decided (Trey, 2026-11-22).** A nightly `pg_dump` of the catalog plus a weekly copy of the Parquet directory to the `backups` share on Trey's TrueNAS server (Trey, 2026-11-22; not mounted on this box yet). How the service authenticates waits until TrueNAS's share setup changes, which Trey plans.
 - **Calendar, left open by Phase 1 (2026-11-22):**
   - Session names (`gth`, `pre`, `rth`, `curb`, `post`, `closed`) are a proposal.
@@ -397,5 +396,5 @@ Revised 2026-11-22 to match the decisions above. Each phase ends with a check th
   - TLT and SMH are treated as 16:00 products, though they quoted 16:00–16:15 on 2026-11-19 (the ETF spike below). RUT (AM) isn't listed; it falls back to 09:30–16:00.
   - Stock post-market on half days is set to end at 20:00, not probed (Alpaca spike).
   - Settlement instants per root aren't in the calendar yet.
-- **Installing the service: decided (Trey, 2026-12-07):** its own user, listening on the LAN. Steps in Build plan, Phase 4. Start it only when nothing else needs the production login (the completeness monitor runs until 2026-12-09 09:00 ET).
+- **Installing the service: decided (Trey, 2026-12-07):** its own user, listening on the LAN. Steps in Build plan, Phase 4. Start it only when nothing else needs the production login.
 - **Merge schedule and grace period**, and why merged months came out about 1.6 times bigger than bulk-loaded ones in the benchmark (56 MB against 33–37 MB).

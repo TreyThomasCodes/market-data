@@ -6,7 +6,7 @@ import polars as pl
 import pytest
 import thetadatadx as tdx
 
-from market_data.fetcher import Fetcher, streamed
+from market_data.fetcher import Fetcher, NotYetServed, streamed
 from market_data.ingest import IngestError, continue_seq, convert
 from market_data.store import LAKE, Store
 from market_data.tables import ensure_tables
@@ -119,6 +119,17 @@ def test_not_found_is_stored_empty(lake, cal, tmp_path):
     f = fetcher(lake, cal, md, tmp_path)
     f.ensure([TICK])
     assert split(lake, [TICK]) == ([TICK], []) and stored(lake).height == 0
+
+
+def test_not_found_on_a_recent_day_thetadata_isnt_serving_stores_nothing(lake, cal, tmp_path):
+    md = FakeMD(ticks(), script=[tdx.NotFoundError("nothing")])
+    md.option_list_contracts = lambda list_type, d, symbol: (_ for _ in ()).throw(tdx.NotFoundError("nothing"))
+    f = fetcher(lake, cal, md, tmp_path)
+    u = Unit("option_quote_tick", "SPXW", date(2026, 11, 20), expiration=date(2026, 11, 20), strike=5145.0,
+             right="C")
+    with pytest.raises(NotYetServed):
+        f.ensure([u])
+    assert split(lake, [u]) == ([], [u]) and stored(lake).height == 0
 
 
 def test_a_bad_chunk_stores_nothing_and_leaves_no_parts(lake, cal, tmp_path):

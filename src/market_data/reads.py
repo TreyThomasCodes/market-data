@@ -11,8 +11,8 @@ answered) and yields one Arrow table per date, so a long range never has to fit 
   contract, unless a whole chain is asked for by name (`/chain`).
 - A chain without an expiration is the nearest expiration on or after the date (Trey, 2026-12-04), found in the
   date's quote list.
-- A date that may still be incomplete is refused (NotStorable, a 409) until the completeness rule settles (Trey,
-  2026-12-04).
+- A date that may still be incomplete is refused (NotStorable, a 409; Trey, 2026-12-04): yesterday counts as
+  complete from 03:00 ET (fetcher: the date-completeness monitor's result).
 - Index bars are built from 1-second levels: the bar [start, end) takes the levels in (start, end], so open is the
   first level after start and close the level at end (Trey, 2026-12-04). Bars run from the session's open; the last
   one ends at the close. Bars with no levels are left out.
