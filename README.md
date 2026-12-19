@@ -18,7 +18,7 @@ What it doesn't change: the first fetch is still limited by each source's speed.
 
 1. **Store:** DuckLake, with its catalog in a Postgres instance of its own on the main box, not a database on the existing Timescale instance. Measured against TimescaleDB, see [Why DuckLake](#why-ducklake).
 2. **Repo:** this one, separate from the research repo, because other clients use it too.
-3. **Host:** straight on Trey's main box for now (16 cores, 125 GB RAM, local NVMe), where the research backtests already run. Queries run inside the service, so it needs real cores.
+3. **Host:** straight on Trey's main box for now (16 cores, 125 GB RAM, local NVMe), where the research backtests already run. Queries run inside the service, so it needs real cores. **Changed 2026-12-19:** it moved to its own box, `marketdata`, after the main box crashed on 2026-12-07 and took the service with it (see Deployment).
 4. **Live data** (IBKR quotes for live trading) comes later. Results keep the same shapes, so adding live data doesn't change callers.
 5. **First sources:** ThetaData (intraday included), Alpaca, Alphanume, the trading calendar, and event dates (earnings, economic releases). NT8 and Databento after.
 
@@ -28,12 +28,12 @@ What it doesn't change: the first fetch is still limited by each source's speed.
 clients (research scripts via md.py, other clients)
    │  HTTP only: typed calls, jobs, status.  Results as Arrow (zstd when large)
    ▼
-market-data service  (Python, systemd, on the main box)
+market-data service  (Python, systemd, on its own box: marketdata)
    │  answers from the store; fetches what's missing first
    │  one queue per source (ThetaData: at most 4 in flight)
    ▼                                  ▼
 DuckLake                              ThetaData · Alpaca · Alphanume · event sources
-  data:    Parquet on local NVMe
+  data:    Parquet on a local ZFS pool
   catalog: Postgres on the same box
 ```
 
@@ -226,10 +226,15 @@ DuckLake keeps a table as ordinary Parquet files plus a small SQL database, the 
 
 ## Deployment
 
-- **Service:** Python, under systemd as its own user `market-data` on the main box (Trey, 2026-12-07). Listens on 127.0.0.1 and the box's LAN address only, never all addresses. There's no firewall on the box (Trey, 2026-12-07), so anything on the LAN can reach the API: there are no accounts (Deliberately left out), and a caller can read anything stored and queue fetches and jobs.
-- **Data:** Parquet under a data directory on local NVMe (git-ignored). Not on network storage, which slows every sweep.
-- **Catalog:** its own Postgres instance on the same box (Trey, 2026-11-21), so each query's catalog round trip stays local.
-- **Secrets:** `THETADATA_API_KEY`, the Alpaca and Alphanume keys, and event-source keys go in an environment file readable only by the service user. Never in the repo, never in logs.
+Moved off the main box on 2026-12-19. The host's design choices are recorded in the homelab repo (decisions D32-D41, runbook `docs/runbooks/market-data-move.md`); this is what runs.
+
+- **Host:** `marketdata` (Trey, 2026-12-16), an AceMagic AD15 mini PC used for nothing else: i5-12450H (8 cores, 12 threads), 16 GB RAM, Ubuntu 26.04 LTS, bare metal. It's a dedicated box because the main box runs experimental GPU work and crashed on 2026-12-07 (kernel memory corruption), taking the service and a monitor run with it. Clients use `MD_URL=http://marketdata.home.thms.io:8780`.
+- **Service:** Python, under systemd as its own user `market-data` (Trey, 2026-12-07), installed by `deploy/install.sh` (on this box: `sudo UV=/usr/local/bin/uv deploy/install.sh`; uv is installed system-wide, at the main box's version). Listens on 127.0.0.1 and the box's LAN address only, never all addresses. There's no firewall on the box (ufw inactive), so anything on the LAN can reach the API: there are no accounts (Deliberately left out), and a caller can read anything stored and queue fetches and jobs. DuckDB's memory limit stays at the 2 GB default.
+- **Data:** a single-disk ZFS pool `md` (Trey, 2026-12-19). `md/data` is the data directory, `/opt/market-data/data` (`recordsize=1M`, lz4), and the lake keeps its path, `/opt/market-data/data/lake`. The ZFS cache is capped at 3 GiB, leaving the rest for DuckDB. The disk is the box's 512 GB SATA SSD until a 2 TB NVMe replaces it (`zpool replace`, same paths). It's local, never network storage, which slows every sweep. ZFS checksums detect corruption but can't repair it on one disk: the backup copy is the repair.
+- **Catalog:** its own Postgres on the same box (Trey, 2026-11-21), so each query's catalog round trip stays local. Here that's PostgreSQL 17 from the PostgreSQL apt repository, installed natively under systemd, not the `md-catalog` container (Trey, 2026-12-19): on a box with one job, Docker would exist only for this. It listens on localhost:5432 (`MD_CATALOG_PORT=5432`), database `md_catalog`, role `market_data`, and its data is on its own dataset, `md/pg` at `/var/lib/postgresql` (`recordsize=16K`). It sits outside the data directory, because a recursive chown of that directory would break Postgres. `deploy/catalog.compose.yml` remains for development checkouts.
+- **Start order:** `deploy/market-data.service` waits for `docker.service`, which this box doesn't have. A drop-in, `/etc/systemd/system/market-data.service.d/10-marketdata.conf`, orders it after `postgresql@17-main.service` and asserts that `/opt/market-data/data` is a mount point, so a boot where ZFS didn't mount can't write the store to the boot disk. `install.sh` replaces only the main unit, so the drop-in survives updates.
+- **Secrets:** `THETADATA_API_KEY`, the Alpaca and Alphanume keys, and event-source keys go in an environment file readable only by the service user (`/etc/market-data/env`). Never in the repo, never in logs.
+- **Backups:** not built yet; the store counts as irreplaceable. The lake and the catalog are in one pool so that one `zfs snapshot -r md` captures both at the same instant, consistent with each other, for `zfs send` to TrueNAS (also ZFS).
 - **Upkeep:** merges, snapshot expiry and file cleanup run on a schedule in the service.
 
 ## Build plan
@@ -346,11 +351,12 @@ Revised 2026-11-22 to match the decisions above. Each phase ends with a check th
   - **Two logins, tested 2026-12-07** (`spikes/session_limit.py`, `spikes/session_overlap.py`; output under `data/spikes/session_limit/`). The waiting rule rested on one October test with ThetaData's official Python library, and ThetaData's docs don't mention it: they say only that the concurrent-request limit is account-wide. With ThetaDataDx 0.9.0 on production, each login does end the other's session: the server answers the old one "Invalid session ID. This can occur if more than one terminal is running." But ThetaDataDx logs in again and restarts the request from its first chunk ("session refresh during stream"). Short requests on two clients, and the service's own client after another login, all succeeded with no error reaching the caller. Two streams of one contract's ticks overlapping by a second also finished, with the correct row counts, but each restarted once a round and took 41-72 s against about 5 s alone. So a second process on the account costs time, not answers.
   - **No chunk is handed over twice** (`spikes/session_restart.py`, same day). A stream already running isn't cut off by another login: the session is checked when a request starts, which is where ThetaDataDx logs in again and restarts, before any chunk has reached the handler. Checked with every chunk fingerprinted (rows, contract, first and last time). One contract's ticks (169 chunks) had a second login land at chunks 64, 122 and 48, and a control run had none: all 1,379,066 rows, no repeats. The 0DTE chain at 1 second (1,038 chunks; ThetaData takes about two minutes before the first, then sends the rest in about 35 s) had a second login land at chunk 121: all 8,096,746 rows, no repeats, no restart.
   - After the move, the checkout can't open the real store: `.env` there still names the old path, and the attach refuses it. The service is the only door, as planned; tests use throwaway catalogs and aren't affected.
+  - **Moved to marketdata, 2026-12-19** (homelab runbook `docs/runbooks/market-data-move.md`). The lake was copied with rsync (same absolute path, so the catalog's `data_path` stayed valid and `move-store.sh` wasn't needed), and the catalog went across with `pg_dump` and `pg_restore` (Postgres 17 on both ends). It matched the main box exactly: 1,039 live files, 174,896,389 rows, snapshot 1091. Checked from the main box through `md.py` (18 checks): stored SPX 1-second bars and SPXW 0DTE chains (the 12:00 snapshot and the whole session) answered without a ThetaData request; an uncovered day (SPX 2024-03-18) fetched with marketdata's first production login and was then served from the store. The main box's service is disabled and its copy is kept until about 2027-01-02. Don't run the service from a checkout there meanwhile: its `.env` still opens the old copy, and a second login would split the production session.
 
 **Phase 5: Other sources.** Alpaca after its spike, then Alphanume, then events: EDGAR Item 2.02 filings, FRED release dates with a table of release times, and FOMC dates. `GET /events`.
 
 **Phase 6: Operations**
-- Backups to the TrueNAS `backups` share, once the share setup is ready.
+- Backups to TrueNAS: `zfs send` of the `md` pool's snapshots (Deployment).
 - The merge schedule, after the merge spike.
 - The freshness rule, now that date completeness is settled.
 - The main backtest universe's fill as a job (about 90 hours).
