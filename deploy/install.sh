@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Install or update the market-data service from this checkout's HEAD (README: Deployment). Run as root:
 #
-#   sudo UV="$(command -v uv)" deploy/install.sh
+#   sudo deploy/install.sh
+#
+# uv is found on root's PATH (e.g. /usr/local/bin, which sudo keeps). If it's only under a home directory, pass it:
+# sudo UV="$(command -v uv)" deploy/install.sh
 #
 # What it does (each step safe to repeat):
 #   1. A system user and group `market-data`, no login shell, home /opt/market-data.
@@ -21,7 +24,7 @@
 #
 # The store itself moves once, with deploy/move-store.sh.
 #
-# Settings (environment): UV (path to uv, required), LAN_IF (default: the interface of the default route), PORT
+# Settings (environment): UV (path to uv; default: uv on PATH), LAN_IF (default: the interface of the default route), PORT
 # (8780), SRC_ENV.
 set -euo pipefail
 
@@ -34,8 +37,9 @@ KEEP=3
 die() { echo "install: $*" >&2; exit 1; }
 step() { echo "== $*"; }
 
-[[ $EUID -eq 0 ]] || die "run as root (sudo UV=\"\$(command -v uv)\" deploy/install.sh)"
-[[ -n "${UV:-}" && -x "$UV" ]] || die "set UV to the uv binary: sudo UV=\"\$(command -v uv)\" $0"
+[[ $EUID -eq 0 ]] || die "run as root (sudo deploy/install.sh)"
+UV="${UV:-$(command -v uv || true)}"
+[[ -n "$UV" && -x "$UV" ]] || die "uv not found on root's PATH; install it system-wide or pass it: sudo UV=\"\$(command -v uv)\" $0"
 git() { command git -c safe.directory="$REPO" -C "$REPO" "$@"; }
 
 LAN_IF="${LAN_IF:-$(ip -4 route show default | awk '{print $5; exit}')}"
